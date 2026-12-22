@@ -19,8 +19,9 @@
 > release preflight 50 ok / 0 warnings, off-minute runs `he_level_value` and
 > `sme_report --dry-run` both `skipped`/exit 0, logged SUCCESS. The
 > orchestrator fast-forwarded `STAGING_docker` 7edae9c → fb05ad1.
-> **Open:** the **staging** DB still needs, in order,
-> `sql/sme_reports_config.sql` → hhm_rpp_ge migrations 001–009 →
+> **Future (not pending):** the staging server `staging-acq-vm-1` does not
+> exist yet (owner, 2026-12-22). When it has a database, that database needs,
+> in order, `sql/sme_reports_config.sql` → hhm_rpp_ge migrations 001–009 →
 > `db/setup-role.sql` (tracked in the orchestrator's BUILD.md). On dev the
 > CT/CV viewers build but show every system "not reporting": the `api.ge_*`
 > data ends 2026-12-03 because hhm_rpp_ge's insight stages are off on dev
@@ -53,7 +54,8 @@
 `node index.js <report_family>`, it computes the current schedule slot
 (`ccc-HH:mm` in America/New_York, e.g. `mon-08:00`), loads the subscriptions
 for that family whose `alert.reports.email_schedule` marks that slot true,
-builds per-user HTML reports from staging-DB queries, and emails them via
+builds per-user HTML reports from PostgreSQL queries (on this host, the
+`dev` database on `dev-acq-vm-1`), and emails them via
 Office 365 SMTP. One extra family, `monday`, is a read-only Monday.com board
 query. A second, independent engine under `sme_reports/` serves the
 `sme_report` family (see below) and does not touch the `alert.reports` schema
@@ -67,7 +69,7 @@ not here. New schedules go in the shared svc crontab per the paradigm.
 
 ## ⚠️ Do not run report families at live dt slots on this box
 
-`alert.reports` on this staging DB holds real customer subscriptions
+`alert.reports` in this host's `dev` database holds real customer subscriptions
 (heaviest: `mon-08:00`, 76 matches). A family invoked at a subscribed
 half-hour mark sends real email. Safe invocations:
 
@@ -276,9 +278,9 @@ cleanup (owner sign-off).
   values, commented out. `pg-pool.js` falls back `PGHOST || PG_HOST` (etc.),
   so *uncommenting* that block would silently point the app at Azure PROD —
   leave it commented; it exists only as an operator reference.
-- **Password rotation.** There is no rotation script in the fleet; the staging
-  server's `/opt/resources/scripts/rotate-envs-20260817.sh` is not part of the
-  server runbook. `reports_rw` rotates through `/root/reports_rw_pw` +
+- **Password rotation.** There is no rotation script in the fleet;
+  `/opt/resources/scripts/rotate-envs-20260817.sh`, from an earlier server (it
+  is not present on `dev-acq-vm-1`), is not part of the server runbook. `reports_rw` rotates through `/root/reports_rw_pw` +
   `db/setup-role.sql` (server runbook 3.8 and 4.0.3); rotating the `postgres`
   password never touches this `.env`.
 - **`utils/` museum.** `utils/db/sql/` still carries SQL for other apps
