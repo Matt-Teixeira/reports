@@ -10,6 +10,22 @@
 > fails on `activity-recipients.sql` and the CT/CV viewers fail on schema
 > `api`. The views come from hhm_rpp_ge migrations 001–009; the script skips
 > a missing one with a NOTICE, so re-run it after those land.
+>
+> **Status (S4 closed 2026-12-22):** merge `fb05ad1` pushed to `DEV_docker`.
+> `db/setup-role.sql` applied to the **dev** DB (all 13 views granted, no
+> NOTICEs; `reports_rw` password unchanged — fed the `.env` value via stdin,
+> since `/root/reports_rw_pw` needs sudo; that file was not compared).
+> Released by the owner as `fb05ad1` (`RELEASE_AT=2026-12-22T17:09:52Z`):
+> release preflight 50 ok / 0 warnings, off-minute runs `he_level_value` and
+> `sme_report --dry-run` both `skipped`/exit 0, logged SUCCESS. The
+> orchestrator fast-forwarded `STAGING_docker` 7edae9c → fb05ad1.
+> **Open:** the **staging** DB still needs, in order,
+> `sql/sme_reports_config.sql` → hhm_rpp_ge migrations 001–009 →
+> `db/setup-role.sql` (tracked in the orchestrator's BUILD.md). On dev the
+> CT/CV viewers build but show every system "not reporting": the `api.ge_*`
+> data ends 2026-12-03 because hhm_rpp_ge's insight stages are off on dev
+> (`INSIGHT_*` flags, no `insight_writer` role) — enabling them is an owner
+> decision via pg_manage_v2, not a reports fault.
 
 > **DEV merged into `DEV_docker` 2026-10-19** (`origin/DEV` at cb2c438: SITE
 > GROUP USERS / customer-users sections on fleet and customer summaries, and
