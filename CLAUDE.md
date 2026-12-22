@@ -1,5 +1,16 @@
 # CLAUDE.md
 
+> **PROD merged into `DEV_docker` again 2026-12-22** (`origin/PROD` at
+> 20fbb9b, the work after cb2c438: System Activity pages v2 + the one-file
+> app, report feedback, EDU-primary compressor state, GE CT / CV Insights
+> viewers, report catalogue docs; orchestrator task S4). It needed a role
+> widening — `users.roles` and the 13 `api.ge_ct_*`/`ge_cv_*` views; see
+> *Least-privilege DB role*. **Re-run `db/setup-role.sql` on any database
+> before deploying this code there**, or every System Activity page build
+> fails on `activity-recipients.sql` and the CT/CV viewers fail on schema
+> `api`. The views come from hhm_rpp_ge migrations 001–009; the script skips
+> a missing one with a NOTICE, so re-run it after those land.
+
 > **DEV merged into `DEV_docker` 2026-10-19** (`origin/DEV` at cb2c438: SITE
 > GROUP USERS / customer-users sections on fleet and customer summaries, and
 > the Anomaly Report under `sme_reports/incident/`). It needed a role widening
@@ -70,12 +81,46 @@ than falling through to the live slot batch, and an argument error exits **3**
 (usage), not 1 — same grading as an unknown report family.
 
 `alert.sme_reports` rows are inert until **both** gates open (`enabled=true`
-AND `dry_run=false`). On this host it holds two rows (ids 1–2, both
-`enabled=false`, `dry_run=false`, scheduled `mon-08:00` — checked
-2026-10-19), so the scheduled mode is a no-op until someone flips `enabled`
-— **which alone would make them send**. Config rows are written by the
+AND `dry_run=false`). On this host it holds two rows (checked 2026-12-22;
+last changed 2026-11-06), both `customer_summary` for C0051 with
+`options: {"system_pages": true}`, `enabled=false`, `dry_run=false`:
+row 1 at `fri-10:00` to three Avante addresses, row 2 at `fri-10:30` to six
+customer-side addresses. The scheduled mode is a no-op until someone flips
+`enabled` — **which alone would make row 1 send**. Row 2 is refused by the
+System Activity pilot gate whatever its flags.
+
+**System Activity pilot gate.** A run that emails activity pages (scheduled
+`options.system_pages`, or one-off `--system-pages --email`) may address only
+`PILOT_RECIPIENTS` in `sme_reports/incident/page_policy.js`, To and CC alike;
+internal pages only ever go to `@avantehs.com`. It is checked on every config
+row (dry ones too) and again at send time. Widening that list is the change
+that lets pages reach customers — treat it as a recipients change, in review. Config rows are written by the
 frontend; this app only reads them, and writes one
 `alert.sme_report_sends` row per envelope recipient per delivery attempt.
+
+## GE CT / CV Insights viewers (merged from PROD 2026-12-22)
+
+`sme_reports/ct/` and `sme_reports/cv/` (shared page code in
+`sme_reports/insights/`) build one-file Internal HTML viewers on demand:
+
+```bash
+docker compose run --rm app npm run report:ct   # -> sme_reports/out/Avante-GE-CT-Insights-Internal-<day>.html
+docker compose run --rm app npm run report:cv
+```
+
+Standalone CLIs, **not** `index.js` families: no email, no schedule, no
+`run_outcome` event, no run log. They open their own connection
+(`sme_reports/ct/db.js`): the app's `PGHOST`/`PGUSER`/… credentials and
+`utils/db/pg-ssl.js` TLS, but every session is
+`default_transaction_read_only=on` and `open()` refuses otherwise. PROD read
+the legacy `PG_HOST`/`PG_PW` names; the docker port deliberately has **no
+fallback** to them — in this `.env` they exist only in the commented
+PROD-Azure block. They read only the 13 `api.ge_*` views (never `insight.*`),
+`config.acquisition`/`config.log` and `public.systems/sites/customers`.
+Tests are DB-free: `node --test sme_reports/{ct,cv,insights}/test/*.test.js`,
+`node sme_reports/dev/check_ct.js`, `check_cv.js`. The `.json.gz` fixtures are
+prod telemetry with real SME system ids; customer and site names are
+placeholders.
 
 **PDF archiving is deliberately disabled** (owner decision 2026-08-31). No
 copies of delivered PDFs or history sidecars are written to disk. Four sites
@@ -132,9 +177,14 @@ Other strengths to preserve through the migration:
   and four more `users` columns (`first_name`, `last_name`,
   `last_logged_in`, `system_list_config`) — eight in all.
   `get-system-identity.sql` joins the site-group tables for every system, so
-  **without these grants every `sme_report` run fails**. `hhm_credentials`,
-  the users columns `phone_number`/`roles`/`notify_sms`/`alert_list_config`,
-  and the rest of `public` stay unreachable.
+  **without these grants every `sme_report` run fails**. Widened a third
+  time 2026-12-22 (second PROD merge, owner decision): `users.roles` (nine
+  columns — the System Activity staff scrub, `activity-recipients.sql`) and
+  `USAGE` on schema `api` plus `SELECT` on exactly the 13 `api.ge_ct_*` /
+  `api.ge_cv_*` views (the CT/CV viewers; owner-privileged views, so nothing
+  in `insight`). `hhm_credentials`, the users columns
+  `phone_number`/`notify_sms`/`alert_list_config`, `api.hca_odata`,
+  `api.request_history` and the rest of `public` stay unreachable.
   **Run `sql/sme_reports_config.sql` BEFORE `db/setup-role.sql`** — the grants
   name those tables directly and the script is non-transactional (DB-03).
   The script also now sweeps `archive_*` schemas on every run: odd-jobs'

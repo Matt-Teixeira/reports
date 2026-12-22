@@ -7,18 +7,18 @@ const {
   FONT,
   logo_attachment,
   wrap_email,
-  themed_table,
   esc,
   fleet_failure_note
 } = require("./email_theme");
+const { status_html } = require("./email_status");
+const { activity_attachment } = require("./activity_attachment");
 
 const {
   attention_sort,
   is_attention,
   is_urgent,
   is_data_issue,
-  is_limited,
-  condition_cell_record
+  is_limited
 } = require("../conditions");
 const { period_label } = require("../periods");
 
@@ -41,14 +41,16 @@ const send_summary_email = async (
   results,
   failures,
   fleet_pdf_path,
-  { scope_label = null, lookback_days = null, fleet_error = null, activity = null } = {}
+  { scope_label = null, lookback_days = null, window_label = null, fleet_error = null, activity = null } = {}
 ) => {
   const date = new Date().toISOString().slice(0, 10);
   // Scoped runs lead with WHO the summary covers; non-default periods say
   // so in the subject — a 7-day, a 6-month and a 30-day summary sent the
   // same day must be tellable apart from the inbox list. The wording is
   // shared with the artifact tags (periods.js).
-  const label = period_label(lookback_days);
+  // window_label: an explicit window's own span ("Oct 9 14:00 – Oct 11,
+  // 2026 18:00 ET"), which the inbox list needs more than a period name.
+  const label = window_label || period_label(lookback_days);
   const period = label ? ` — ${label}` : "";
   const subject = `Magnet Health Summary — ${scope_label ? `${scope_label} — ` : ""}${results.length} systems${period} — ${date}`;
 
@@ -78,39 +80,18 @@ const send_summary_email = async (
       ? `<b>${analyzed_count}</b> systems analyzed — ${tiers}${limited_clause}.`
       : `<b>${analyzed_count}</b> systems analyzed — no systems need attention${limited_clause}.`;
 
-  const columns = [
-    { label: "SYSTEM", width: "90" },
-    { label: "SITE" },
-    { label: "CONDITION", width: "210" }
-  ];
-  const rows = sorted.map((r) => [
-    `<b>${esc(r.system_id)}</b>`,
-    `${esc(r.site_name)}<br><span style="font-size:11px;color:${COLORS.grey};">${esc(r.manufacturer)} ${esc(r.modality || "")}</span>`,
-    condition_cell_record(facts_of(r))
-  ]);
-
+  // A scoped run's email is customer-facing: failure wording goes through
+  // the same whitelist classifier as the scoped PDF (raw messages stay in
+  // the run log), so the two can never disagree.
+  const reason_of = (m) =>
+    scope_label ? require("../render/fleet_model").customer_failure_reason(m) : m;
   let body_html =
     `<p style="${FONT}font-size:14px;color:${COLORS.navy};margin:0 0 14px 0;">${headline}</p>` +
-    themed_table(columns, rows);
-
-  if (failures && failures.length) {
-    // A scoped run's email is customer-facing: failure wording goes
-    // through the same whitelist classifier as the scoped PDF (raw
-    // messages stay in the run log), so the two can never disagree.
-    const { customer_failure_reason } = require("../render/fleet_model");
-    const reason_of = (m) => (scope_label ? customer_failure_reason(m) : m);
-    body_html +=
-      `<p style="${FONT}font-size:13px;color:${COLORS.navy};margin:18px 0 8px 0;"><b>${failures.length} system${failures.length === 1 ? "" : "s"} did not produce a report</b></p>` +
-      themed_table(
-        [{ label: "SYSTEM", width: "90" }, { label: "REASON" }],
-        failures.map((f) => [
-          `<b>${esc(f.system_id)}</b>`,
-          `<span style="color:${COLORS.grey};">${esc(reason_of(f.message))}</span>`
-        ])
-      );
-  }
+    status_html(results, { failures: failures || [], reason_of });
 
   const attachments = [logo_attachment()];
+  // What carried activity part 1, for the send log.
+  let activity_sent = null;
   if (fleet_pdf_path) {
     attachments.push({
       filename: path.basename(fleet_pdf_path),
@@ -137,14 +118,29 @@ const send_summary_email = async (
   // not be built is NAMED, never just absent from the zip.
   if (activity) {
     const first = activity.zips[0];
-    if (first) attachments.push({ filename: first.filename, path: first.path });
-    const n = activity.pages;
     const parts = activity.zips.length;
-    let note =
-      n
-        ? `The attached <b>System Activity</b> zip holds ${n} interactive page${n === 1 ? "" : "s"}, one for each system below that needs attention, has a data issue, or could not be analyzed: its alert detections, notifications and readings over this period. Open them in a web browser.` +
-          (parts > 1 ? ` The pages are split into ${parts} zips; this email carries part 1 and parts 2–${parts} follow in separate emails.` : "")
-        : "";
+    // Small, Avante-only: the HTML itself; otherwise the zip (activity_attachment.js).
+    activity_sent = first
+      ? activity_attachment(first, { parts, recipients: batch_email.recipients, cc_list: batch_email.cc_list })
+      : null;
+    if (activity_sent) attachments.push({ filename: activity_sent.filename, path: activity_sent.path });
+    const n = activity.pages;
+    const internal = activity.audience === "internal";
+    const carrier =
+      activity_sent && !activity_sent.zipped
+        ? `The attached <b>System Activity</b> file, <b>${esc(activity_sent.filename)}</b>, is one interactive page`
+        : `The attached <b>System Activity</b> zip holds one interactive file${first && first.app ? `, <b>${esc(path.basename(first.app))}</b>` : ""}`;
+    // The app: one file per zip part, opening on a list of every flagged
+    // system. Pages: one file per system.
+    let note = !n
+      ? ""
+      : activity.format === "app"
+        ? `${carrier}. Open it in a web browser: it lists the ${n} system${n === 1 ? "" : "s"} below that need${n === 1 ? "s" : ""} attention, ${n === 1 ? "has" : "have"} a data issue, or could not be analyzed, and selecting one shows its alert detections, notifications and readings over this period.` +
+          (internal ? " This is the <b>internal</b> copy: Avante staff recipients are included." : "") +
+          (parts > 1 ? ` It is split into ${parts} zips; this email carries part 1 and parts 2–${parts} follow in separate emails. Each part opens on the full list and holds its share of the systems.` : "")
+        : `The attached <b>System Activity</b> zip holds ${n} interactive page${n === 1 ? "" : "s"}, one for each system below that needs attention, has a data issue, or could not be analyzed: its alert detections, notifications and readings over this period. Open them in a web browser.` +
+          (internal ? " These are the <b>internal</b> copies: Avante staff recipients are included." : "") +
+          (parts > 1 ? ` The pages are split into ${parts} zips; this email carries part 1 and parts 2–${parts} follow in separate emails.` : "");
     if (activity.page_failures.length) {
       const ids = activity.page_failures.map((f) => esc(f.system_id)).join(", ");
       note += `${note ? " " : ""}An activity page could not be produced for ${ids}.`;
@@ -180,7 +176,8 @@ const send_summary_email = async (
       urgent: urgent.map((r) => r.system_id),
       data_issues: data_issues.map((r) => r.system_id),
       fleet_pdf: fleet_pdf_path || null,
-      activity_zip: activity && activity.zips[0] ? activity.zips[0].filename : null,
+      activity_attachment: activity_sent ? activity_sent.filename : null,
+      activity_zipped: activity_sent ? activity_sent.zipped : null,
       failures: (failures || []).length,
       status,
       accepted,

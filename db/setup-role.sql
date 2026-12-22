@@ -17,13 +17,22 @@
 -- is non-transactional (DB-03) — against a database without those objects it
 -- stops midway, having applied everything above the failure.
 --
--- Grant surface (verified against the code 2026-08-31, post-PROD-merge):
+-- PREREQUISITE (2026-12-22): the api.ge_ct_*/ge_cv_* views come from
+-- hhm_rpp_ge's migrations (001-009). They are granted in a loop that SKIPS a
+-- missing view with a NOTICE rather than aborting this non-transactional
+-- script midway: the core report families do not need them, only the
+-- on-demand CT/CV viewers do. Re-run this script after those migrations land.
+--
+-- Grant surface (verified against the code 2026-08-31, post-PROD-merge;
+-- widened 2026-12-22, second PROD merge):
 --   READS   alert.* , mag.* , config.* , edu.*  (report queries join broadly here)
 --           util.ip_sec                          (VPN IP lookups)
 --           public.customers / sites / systems   (entity joins)
 --           public.site_groups / site_group_sites / user_site_groups
 --                                                 (site groups, 2026-10-19)
---           public.users — EIGHT COLUMNS ONLY, column-level (see below)
+--           public.users — NINE COLUMNS ONLY, column-level (see below)
+--           api.ge_ct_* / api.ge_cv_* — the 13 GE CT/CV Insights views, by
+--                                 name (2026-12-22; sme_reports/ct, cv)
 --   WRITES  alert.models              UPDATE  (sql/schedule_matrix.sql)
 --           alert.notifications       UPDATE  (email/sms status updates)
 --           alert.sme_report_sends    INSERT  (sme_reports/sql/insert-send.sql)
@@ -131,15 +140,51 @@ GRANT SELECT ON public.site_groups, public.site_group_sites, public.user_site_gr
 -- derived-recipient path (sme_reports/sql/audience-users.sql, user-caches.sql);
 -- the second four the SITE GROUP USERS / customer-users sections
 -- (sql/site-group-users.sql, sql/customer-users.sql) and the anomaly report's
--- recipients (incident/sql/recipients.sql). A full-table grant would also
--- expose roles, phone numbers and anything added to this table later; the
+-- recipients (incident/sql/recipients.sql). `roles` (added 2026-12-22, owner
+-- decision, second PROD merge) serves the System Activity pages' staff scrub
+-- (incident/sql/activity-recipients.sql): a user holding a staff role is
+-- dropped from a customer's (external) page even when the address is not an
+-- Avante one; without it every page build fails. A full-table grant would
+-- also expose phone numbers and anything added to this table later; the
 -- column list keeps the original "nothing else in public" posture as tight
--- as the features allow — phone_number, roles, notify_sms and
--- alert_list_config stay unreachable. public.hhm_credentials and every other
+-- as the features allow — phone_number, notify_sms and alert_list_config
+-- stay unreachable. public.hhm_credentials and every other
 -- public table remain unreachable (verified by the audit below).
 GRANT SELECT (email_address, status, notify_email, system_list_cache,
-              first_name, last_name, last_logged_in, system_list_config)
+              first_name, last_name, last_logged_in, system_list_config,
+              roles)
   ON public.users TO reports_rw;
+
+-- api: the GE CT / CV Insights viewers (sme_reports/ct, sme_reports/cv,
+-- added 2026-12-22, owner decision). USAGE on the schema plus SELECT on
+-- exactly these 13 views — NOT "ALL TABLES IN SCHEMA api", which would also
+-- reach api.hca_odata and api.request_history. The views are owner-privileged
+-- (not security_invoker), so no grant on insight.* is needed or given. The
+-- viewers additionally read config.acquisition/config.log and
+-- public.systems/sites/customers, all granted above.
+REVOKE ALL ON ALL TABLES    IN SCHEMA api FROM reports_rw;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA api FROM reports_rw;
+REVOKE ALL ON SCHEMA api                  FROM reports_rw;
+GRANT USAGE ON SCHEMA api                 TO reports_rw;
+DO $$
+DECLARE
+  v text;
+BEGIN
+  FOREACH v IN ARRAY ARRAY[
+    'ge_ct_system_summary_v', 'ge_ct_days_v', 'ge_ct_daily_v', 'ge_ct_exams_v',
+    'ge_ct_tube_v', 'ge_ct_findings_v', 'ge_ct_capabilities_v', 'ge_ct_boots_v',
+    'ge_cv_system_summary_v', 'ge_cv_daily_v', 'ge_cv_capabilities_v',
+    'ge_cv_findings_v', 'ge_cv_codes_v']
+  LOOP
+    IF EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+               WHERE n.nspname = 'api' AND c.relname = v) THEN
+      EXECUTE format('GRANT SELECT ON api.%I TO reports_rw', v);
+    ELSE
+      RAISE NOTICE 'api.% does not exist (hhm_rpp_ge migrations not applied?) — not granted; the CT/CV viewers will fail until this script is re-run', v;
+    END IF;
+  END LOOP;
+END
+$$;
 
 -- ---------------------------------------------------------------------------
 -- ARCHIVED-PARTITION SWEEP (added 2026-08-31).
@@ -229,9 +274,16 @@ BEGIN
           'site_groups','site_group_sites','user_site_groups')
         AND e.priv = 'SELECT')
     -- column-level grant: has_any_column_privilege reports SELECT here, which
-    -- is why this reads the same as a table grant. The eight-column scope is
+    -- is why this reads the same as a table grant. The nine-column scope is
     -- enforced by the GRANT above, not by this clause.
     OR (e.nspname, e.relname, e.priv) = ('public', 'users', 'SELECT')
+    -- the GE CT/CV Insights views, by name; api.hca_odata, api.request_history
+    -- and any future api object stay off the list.
+    OR (e.nspname = 'api' AND e.priv = 'SELECT' AND e.relname IN (
+          'ge_ct_system_summary_v', 'ge_ct_days_v', 'ge_ct_daily_v', 'ge_ct_exams_v',
+          'ge_ct_tube_v', 'ge_ct_findings_v', 'ge_ct_capabilities_v', 'ge_ct_boots_v',
+          'ge_cv_system_summary_v', 'ge_cv_daily_v', 'ge_cv_capabilities_v',
+          'ge_cv_findings_v', 'ge_cv_codes_v'))
     -- extension defaults granted to PUBLIC (read-only; query text masked for
     -- unprivileged roles) — allowlisted explicitly so any OTHER grant trips.
     OR (e.nspname, e.relname, e.priv) = ('public', 'pg_stat_statements', 'SELECT')
@@ -248,6 +300,9 @@ END $$;
 --   SELECT count(*) FROM mag.ge_mm LIMIT 1;             -- OK
 --   SELECT count(*) FROM public.systems;                -- OK
 --   SELECT count(*) FROM public.hhm_credentials;        -- expect: permission denied
+--   SELECT count(*) FROM api.ge_ct_days_v;              -- OK
+--   SELECT count(*) FROM api.hca_odata;                 -- expect: permission denied
+--   SELECT phone_number FROM public.users LIMIT 1;      -- expect: permission denied
 --   UPDATE alert.models SET model = model WHERE false;  -- OK (no-op)
 --   DELETE FROM alert.notifications WHERE false;        -- expect: permission denied
 --   INSERT INTO util.app_run_logs(app_name, run_id) VALUES ('reports', gen_random_uuid());  -- OK

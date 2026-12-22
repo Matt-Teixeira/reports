@@ -2,9 +2,19 @@
    Ported from the hand-built SME21284 timeline: same views, filters, table,
    detail pane and controls. What the seed hard-coded (model codes, threshold
    values, the window, the Crothall/Intelas grouping) now comes from the DATA
-   payload the server embeds. Plain browser JS, no build step. */
-(function(){
-const DATA = JSON.parse(document.getElementById('timeline-data').textContent);
+   payload the server embeds. Plain browser JS, no build step.
+
+   Defines mountTimeline(DATA) and does not run it: a standalone page mounts
+   its one payload on load (timeline.js MOUNT_JS), the System Activity app
+   mounts one per view, into fresh markup each time. Every listener below
+   binds to an element inside that markup, so swapping the markup out drops
+   them and a remount needs no teardown. Keep it so: a listener on document
+   or window here would outlive its view. */
+window.mountTimeline = function(DATA, prefs){
+// prefs: the app's { tz, h24 }, read here and written by the toggles so the
+// reader's choice carries from system to system. A standalone page passes
+// none and starts on the defaults its markup already shows.
+const PREFS = prefs || {};
 
 /* ---------- models ---------- */
 const MODELS = Object.fromEntries(DATA.models.map(m => [m.code, m]));
@@ -17,18 +27,19 @@ const LBL = Object.assign({primary:'He pressure', p_units:'PSI', p_dec:3, level:
 const RECIPS = DATA.recipients_label || `${CUST} users`;
 
 /* ---------- formatting ---------- */
-let TZ = DATA.tz_default;
+let TZ = DATA.zones.some(z => z.tz === PREFS.tz) ? PREFS.tz : DATA.tz_default;
 const fcache = {};
 function fmt(d, opts, tz = TZ){
   const k = tz + JSON.stringify(opts);
   if(!fcache[k]) fcache[k] = new Intl.DateTimeFormat('en-US', {timeZone:tz, ...opts});
   return fcache[k].format(d);
 }
-let H24 = true;
+let H24 = PREFS.h24 !== undefined ? PREFS.h24 : true;
 const timeSec = d => fmt(d, H24 ? {hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'} : {hour:'numeric',minute:'2-digit',second:'2-digit',hour12:true});
 const timeMin = d => fmt(d, H24 ? {hour:'2-digit',minute:'2-digit',hourCycle:'h23'} : {hour:'numeric',minute:'2-digit',hour12:true});
-const dayLabel = d => fmt(d,{weekday:'short',month:'short',day:'numeric'});
+const dayLabel = (d, tz) => fmt(d,{weekday:'short',month:'short',day:'numeric'}, tz);
 const shortDay = d => fmt(d,{month:'short',day:'numeric'});
+const monthLabel = (d, tz) => fmt(d,{month:'long',year:'numeric'}, tz);
 const tzAbbr = () => (DATA.zones.find(z => z.tz === TZ) || {abbr:'UTC'}).abbr;
 function isoOut(d){
   const s = d.toISOString().replace('T',' ').replace('Z','');
@@ -82,10 +93,20 @@ const ORG_ORDER = DATA.org_order || ['Avante', CUST, 'Other'];
 /* ---------- the capture-slot spine ---------- */
 const slots = [], slotAt = new Map();
 for(const x of DATA.slots){
-  const s = {t:new Date(x.t), id:x.t, mag:x.mag, comp:x.comp, run:null, notes:[]};
+  const s = {t:new Date(x.t), id:x.t, mag:x.mag, comp:x.comp, comp_b:!!x.comp_b, alt:x.alt == null ? null : x.alt, run:null, notes:[]};
   slots.push(s); slotAt.set(x.t, s);
 }
 const MAGN = slots.filter(s => s.mag).length, EDUN = slots.filter(s => s.comp != null).length;
+// A second compressor strip: the source the analysis did not choose (the
+// magnet monitor's channel under an EDU primary, or the EDU under a
+// fallback). The compressor alert model watches the EDU, so its
+// expected-alert rule follows whichever strip is the EDU.
+const ALT_SRC = (DATA.sources && DATA.sources.alt) || null;
+const ALTN = slots.filter(s => s.alt != null).length, ALT = !!ALT_SRC && ALTN > 0;
+const ALT_LBL = ALT ? ALT_SRC.label : '';
+const COLS = ALT ? 6 : 5;
+// The vendor channel standing in where the EDU was silent (analyze.js merge).
+const BK_LBL = (DATA.sources && DATA.sources.backup) || '';
 runs.forEach(r => { const s = slotAt.get(r.slot.getTime()); if(s){ s.run = r; r.slotRef = s; } });
 const LAST_RUN_SLOT = runs.length ? runs[runs.length-1].slot.getTime() : 0;
 // A notification belongs to the slot its run evaluated: the latest run at or
@@ -96,9 +117,11 @@ notes.forEach(b => {
   b.run = b.slot.run; b.slot.notes.push(b);
 });
 // Alerts the data says should have triggered: each model's rule applied to
-// the merged readings.
+// the merged readings. The compressor model watches the EDU, so a backup
+// reading (comp_b: the vendor channel standing in where the EDU was
+// silent) never makes a compressor alert expected.
 const rule = c => { const m = MODELS[c];
-  if(m.kind === 'compressor') return s => s.comp === false;
+  if(m.kind === 'compressor') return ALT && ALT_SRC.edu ? s => s.alt === false : s => s.comp === false && !s.comp_b;
   if(m.value == null || !s0Field(m)) return null;
   const f = s0Field(m);
   return m.op === '>' ? s => s.mag && s.mag[f] > m.value : m.op === '<' ? s => s.mag && s.mag[f] < m.value : null; };
@@ -126,7 +149,7 @@ function renderSummary(){
   const tile = (k, v, sub, cls) => `<div class="tile${cls ? ' ' + cls : ''}"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${sub}</div></div>`;
   document.getElementById('stat-tiles').innerHTML = [
     tile('Period', `${esc(shortDay(a))} – ${esc(shortDay(b))}`, `${esc(dayLabel(a))} ${timeMin(a)} to ${esc(dayLabel(b))} ${timeMin(b)} ${tzAbbr()} · ${slots.length} half-hour slots`),
-    tile('Readings', `${MAGN} · ${EDUN}`, `magnet · compressor, of ${slots.length} slots`),
+    tile('Readings', ALT ? `${MAGN} · ${EDUN} · ${ALTN}` : `${MAGN} · ${EDUN}`, `magnet · compressor${ALT ? ' · ' + esc(ALT_LBL.toLowerCase()) : ''}, of ${slots.length} slots`),
     tile('Detections', TOTAL, `across ${ORDER.length} alert models in ${runs.length} runs` + (showMissed ? ` · <b>${missedSlots} slots</b> expected, not detected` : '')),
     tile('Notifications', NOTE_ROWS, `in ${notes.length} batches to ${esc(RECIPS)}`),
     tile('Reached', ok, `${off} with both channels off · ${err} error${err === 1 ? '' : 's'}`, 'good')
@@ -145,7 +168,7 @@ function renderLanes(){
   const W = 1100, L = 190, PW = W - L - 10, top = 30, LH = 24;
   const SH = 30, GAP = 26;
   const dataH = top, pY = dataH + SH, pH = 92, lY = pY + pH + 16, lH = 80, cY = lY + lH + 16, cH = 14;
-  const detH = cY + cH + GAP, dY = detH + SH;
+  const vY = cY + cH + 8, detH = (ALT ? vY : cY) + cH + GAP, dY = detH + SH;
   const notH = dY + ORDER.length*LH + GAP, nY = notH + SH, H = nY + LH + 8;
   const x = t => L + (t - T0) / (T1 - T0) * PW;
   const py = v => pY + pH - (v - P_LO) / (P_TOP - P_LO) * pH, ly = v => lY + lH - (v - L_LO) / (L_HI - L_LO) * lH;
@@ -184,16 +207,24 @@ function renderLanes(){
       d += `${pen ? 'L' : 'M'}${x(sl.id).toFixed(1)},${yf(v).toFixed(1)}`; pen = true; }
     return d; };
   s += `<path class="pline" d="${path(m => m.pr, py)}"/><path class="lline" d="${path(m => m.lvl, ly)}"/>`;
-  s += `<text x="${L-12}" y="${cY+cH-3}" text-anchor="end" class="plabel">Compressor</text>`;
   // Consecutive slots in the same state draw as ONE rect (a 6-month window
   // is ~8,760 slots); a gap in readings ends the run.
   const sw = 1800e3 / (T1 - T0) * PW;
-  for(let i = 0; i < slots.length; ){ const a = slots[i]; if(a.comp == null){ i++; continue; }
-    let j = i; while(j + 1 < slots.length && slots[j+1].comp === a.comp) j++;
-    const b = slots[j], x0 = x(a.id) - sw/2, w = x(b.id) - x(a.id) + sw;
-    const when = i === j ? `${esc(dayLabel(a.t))} ${timeMin(a.t)}` : `${esc(dayLabel(a.t))} ${timeMin(a.t)} to ${esc(dayLabel(b.t))} ${timeMin(b.t)}`;
-    s += `<rect class="${a.comp ? 'con' : 'coff'}" x="${x0.toFixed(1)}" y="${cY}" width="${(w+0.3).toFixed(1)}" height="${cH}"><title>${when} ${tzAbbr()}: ${a.comp ? 'running' : 'off'}</title></rect>`;
-    i = j + 1; }
+  // Backup readings (comp_b) draw lighter and say whose reading they are; a
+  // change of source ends a run like a change of state does.
+  const strip = (key, y, label) => {
+    s += `<text x="${L-12}" y="${y+cH-3}" text-anchor="end" class="plabel">${label}</text>`;
+    const bk = sl => key === 'comp' && sl.comp_b;
+    for(let i = 0; i < slots.length; ){ const a = slots[i]; if(a[key] == null){ i++; continue; }
+      let j = i; while(j + 1 < slots.length && slots[j+1][key] === a[key] && bk(slots[j+1]) === bk(a)) j++;
+      const b = slots[j], x0 = x(a.id) - sw/2, w = x(b.id) - x(a.id) + sw;
+      const when = i === j ? `${esc(dayLabel(a.t))} ${timeMin(a.t)}` : `${esc(dayLabel(a.t))} ${timeMin(a.t)} to ${esc(dayLabel(b.t))} ${timeMin(b.t)}`;
+      const via = bk(a) ? ` (${esc(BK_LBL.toLowerCase())} reading; the EDU was silent)` : '';
+      s += `<rect class="${a[key] ? 'con' : 'coff'}${bk(a) ? ' bk' : ''}" x="${x0.toFixed(1)}" y="${y}" width="${(w+0.3).toFixed(1)}" height="${cH}"><title>${label} ${when} ${tzAbbr()}: ${a[key] ? 'running' : 'off'}${via}</title></rect>`;
+      i = j + 1; }
+  };
+  strip('comp', cY, 'Compressor');
+  if(ALT) strip('alt', vY, esc(ALT_LBL));
   ORDER.forEach((c,i) => {
     const m = MODELS[c], y = dY + i*LH, cy = y + LH/2;
     s += `<g class="${active.has(c) ? '' : 'off'}"><line class="laneline" x1="${L}" x2="${L+PW}" y1="${cy}" y2="${cy}"/>`;
@@ -279,7 +310,7 @@ const P_CRIT_AT = P_CRIT.length ? Math.min(...P_CRIT) : Infinity, P_WARN_AT = P_
 const L_SFX = LBL.l_units === '%' ? '%' : '';
 const lvlCell = v => v == null ? nodata : `<span class="${v < LVL_LINE ? 'warn' : ''}">${v.toFixed(LBL.l_dec)}${L_SFX}</span>`;
 const prCell = v => v == null ? nodata : `<span class="${v > P_CRIT_AT ? 'crit' : v > P_WARN_AT ? 'warn' : ''}">${v.toFixed(LBL.p_dec)}</span>`;
-const compCell = v => v == null ? nodata : v ? 'Running' : '<span class="crit">Off</span>';
+const compCell = (v, bk) => (v == null ? nodata : v ? 'Running' : '<span class="crit">Off</span>') + (v != null && bk ? `<span class="to"> · ${esc(BK_LBL.toLowerCase())}</span>` : '');
 function rangeCell(vals, f){
   if(!vals.length) return nodata;
   const lo = Math.min(...vals), hi = Math.max(...vals);
@@ -292,7 +323,7 @@ function slotView(s){
   const missed = showMissed ? expected(s).filter(c => active.has(c) && !have.has(c)) : [];
   const aFlag = [...have].some(isAbsent) && !!s.mag;
   const nv = showNotes ? s.notes.map(b => ({b, rows:visRows(b)})).filter(x => x.rows.length) : [];
-  const key = [...have].join('') + '|' + missed.join('') + '|' + s.comp + '|' + (s.mag ? 1 : 0) + '|' + (aFlag ? 1 : 0);
+  const key = [...have].join('') + '|' + missed.join('') + '|' + s.comp + (s.comp_b ? 'b' : '') + '|' + s.alt + '|' + (s.mag ? 1 : 0) + '|' + (aFlag ? 1 : 0);
   return {s, dets, have, missed, aFlag, nv, key};
 }
 const stCell = v => v ? `<span class="st-${v}">${v === 'SENT' ? 'Sent' : v === 'DISABLED' ? 'Disabled' : 'Error'}</span>` : `<span class="st-none">Not set</span>`;
@@ -332,7 +363,7 @@ function slotRow(v){
     <td class="t">${timeMin(s.t)}</td>
     <td class="num">${s.mag ? lvlCell(s.mag.lvl) : nodata}</td>
     <td class="num">${s.mag ? prCell(s.mag.pr) : nodata}</td>
-    <td>${compCell(s.comp)}</td>
+    <td>${compCell(s.comp, s.comp_b)}</td>${ALT ? `<td>${compCell(s.alt)}</td>` : ''}
     <td class="mk">${markers([v], ref)}</td></tr>`;
 }
 function groupRow(g, open){
@@ -344,10 +375,24 @@ function groupRow(g, open){
     <td class="t"><span class="exp">›</span> ${timeMin(a.t)} to ${end}<span class="count">${g.views.length}</span></td>
     <td class="num">${rangeCell(mags.map(m => m.lvl), lvlCell)}</td>
     <td class="num">${rangeCell(mags.map(m => m.pr), prCell)}</td>
-    <td>${compCell(a.comp)}</td>
+    <td>${compCell(a.comp, a.comp_b)}</td>${ALT ? `<td>${compCell(a.alt)}</td>` : ''}
     <td class="mk">${markers(g.views, ref)}</td></tr>`;
 }
+// Newest first: the reader opens a page to see what is happening now, and
+// on a 6-month period the oldest day used to sit on top of ~180 rows.
+// Past a month, days fold into months; only the newest month starts open.
+const MONTHLY = slots.length > 1 && slots[slots.length-1].t - slots[0].t > 31 * 864e5;
 const expandedDays = new Set();   // days start collapsed
+const expandedMonths = new Set(MONTHLY ? [monthLabel(slots[slots.length-1].t)] : []);
+// Expansion is keyed by labels in the reader's zone. A zone change re-keys
+// it through the slots: whatever held an open slot stays open under its new
+// label — the newest month included, when the period ends just past a month
+// boundary and that month's name changes with the zone.
+function rekey(set, label, was){
+  const open = new Set(set); set.clear();
+  for(const sl of slots) if(open.has(label(sl.t, was))) set.add(label(sl.t));
+}
+const daySummary = dv => markers(dv, '').replace(/<button type="button"/g, '<span').replace(/<\/button>/g, '</span>');
 function renderTable(){
   const views = slots.map(slotView);
   viewById = new Map(views.map(v => [v.s.id, v]));
@@ -359,26 +404,36 @@ function renderTable(){
     else items.push({key:v.key, views:[v], hasNotes:v.nv.length > 0});
   }
   groupById = new Map(items.filter(it => it.views.length > 1).map(it => [it.views[0].s.id, it]));
-  const days = [];
-  for(const it of items){
-    const l = dayLabel(it.views[0].s.t);
+  const months = [];
+  for(const it of [...items].reverse()){
+    const t = it.views[0].s.t, m = MONTHLY ? monthLabel(t) : '', l = dayLabel(t);
+    if(!months.length || months[months.length-1].label !== m) months.push({label:m, days:[]});
+    const days = months[months.length-1].days;
     if(!days.length || days[days.length-1].label !== l) days.push({label:l, items:[]});
     days[days.length-1].items.push(it);
   }
   let html = '';
-  for(const d of days){
-    const collapsed = !expandedDays.has(d.label);
-    const dv = d.items.flatMap(it => it.views);
-    const sum = markers(dv, '').replace(/<button type="button"/g, '<span').replace(/<\/button>/g, '</span>');
-    html += `<tr class="day" data-day="${esc(d.label)}" tabindex="0" aria-expanded="${!collapsed}"><th colspan="5" scope="rowgroup">
-      <span class="exp">›</span> ${esc(d.label)}<span class="dsum">${dv.length} slots</span><span class="dmk">${sum}</span></th></tr>`;
-    if(collapsed) continue;
-    for(const it of d.items){
-      const v0 = it.views[0];
-      if(it.views.length === 1){ html += slotRow(v0); continue; }
-      const open = openGroups.has(v0.s.id);
-      html += groupRow(it, open);
-      if(open) it.views.forEach(v => { html += slotRow(v); });
+  for(const mo of months){
+    if(MONTHLY){
+      const open = expandedMonths.has(mo.label);
+      const mv = mo.days.flatMap(d => d.items.flatMap(it => it.views));
+      html += `<tr class="month" data-month="${esc(mo.label)}" tabindex="0" aria-expanded="${open}"><th colspan="${COLS}" scope="rowgroup">
+        <span class="exp">›</span> ${esc(mo.label)}<span class="dsum">${mo.days.length} day${mo.days.length === 1 ? '' : 's'} · ${mv.length} slots</span><span class="dmk">${daySummary(mv)}</span></th></tr>`;
+      if(!open) continue;
+    }
+    for(const d of mo.days){
+      const collapsed = !expandedDays.has(d.label);
+      const dv = d.items.flatMap(it => it.views);
+      html += `<tr class="day${MONTHLY ? ' in' : ''}" data-day="${esc(d.label)}" tabindex="0" aria-expanded="${!collapsed}"><th colspan="${COLS}" scope="rowgroup">
+        <span class="exp">›</span> ${esc(d.label)}<span class="dsum">${dv.length} slots</span><span class="dmk">${daySummary(dv)}</span></th></tr>`;
+      if(collapsed) continue;
+      for(const it of d.items){
+        const v0 = it.views[0];
+        if(it.views.length === 1){ html += slotRow(v0); continue; }
+        const open = openGroups.has(v0.s.id);
+        html += groupRow(it, open);
+        if(open) it.views.forEach(v => { html += slotRow(v); });
+      }
     }
   }
   document.getElementById('rows').innerHTML = html;
@@ -389,8 +444,9 @@ function renderDetail(){
   if(selected && selected.kind === 'g' && !groupById.has(selected.id)) selected = viewById.has(selected.id) ? {kind:'s', id:selected.id} : null;
   if(!selected){
     el.innerHTML = `<div class="empty"><h3>Slot details</h3><p>Select a row or one of its markers to see that capture slot's readings, detections, ${showMissed ? 'missed alerts ' : ''}and notifications here.</p>
-      <ul class="legend"><li><span class="mkr red">2</span> High-severity detections</li><li><span class="mkr yellow">1</span> Medium-severity detections</li>
-      ${showMissed ? '<li><span class="mkr miss">1</span> Expected but not detected</li>' : ''}<li><span class="mkr green">12</span> Notification, recipients reached</li><li><span class="mkr grey">0</span> Notification that reached no one</li></ul>
+      <ul class="legend"><li><span class="mkr red" aria-hidden="true"></span> High-severity detections</li><li><span class="mkr yellow" aria-hidden="true"></span> Medium-severity detections</li>
+      ${showMissed ? '<li><span class="mkr miss" aria-hidden="true"></span> Expected but not detected</li>' : ''}<li><span class="mkr green" aria-hidden="true"></span> Notification, recipients reached</li><li><span class="mkr grey" aria-hidden="true"></span> Notification that reached no one</li></ul>
+      <p class="legend-note">The number on a marker in the table is that slot's count: detections, ${showMissed ? 'missed alerts, ' : ''}or recipients reached.</p>
       ${DATA.jump ? `<button type="button" class="jump" data-jump="${DATA.jump}">Start where the compressor stopped</button>` : ''}</div>`;
     return;
   }
@@ -399,7 +455,7 @@ function renderDetail(){
     const mags = g.views.map(v => v.s.mag).filter(Boolean);
     const missed = g.views[0].missed;
     el.innerHTML = `<div class="dhead"><p class="kicker">${g.views.length} identical slots</p><h3>${esc(dayLabel(a.t))} ${timeMin(a.t)} to ${esc(shortDay(b.t))} ${timeMin(b.t)} ${tzAbbr()}</h3></div>
-      <section id="d-data"><h4>Readings</h4><div class="stats">${stat(esc(LBL.level), rangeCell(mags.map(m => m.lvl).filter(v => v != null), lvlCell))}${stat(esc(LBL.primary), rangeCell(mags.map(m => m.pr).filter(v => v != null), prCell))}${stat('Compressor', compCell(a.comp))}</div></section>
+      <section id="d-data"><h4>Readings</h4><div class="stats">${stat(esc(LBL.level), rangeCell(mags.map(m => m.lvl).filter(v => v != null), lvlCell))}${stat(esc(LBL.primary), rangeCell(mags.map(m => m.pr).filter(v => v != null), prCell))}${stat('Compressor', compCell(a.comp, a.comp_b))}${ALT ? stat(esc(ALT_LBL), compCell(a.alt)) : ''}</div></section>
       <section id="d-det"><h4>Detections</h4>${actualChips(g.views) || '<p class="nodata">None in these slots</p>'}${g.views[0].aFlag ? '<p class="flag">Absent/Null triggered on every slot here, though magnet data exists for them</p>' : ''}</section>
       ${missed.length ? `<section id="d-miss"><h4>Expected, not detected</h4><div class="chips">${missed.map(c => `<span class="chip miss"><b>${esc(MODELS[c].name)}</b>every slot</span>`).join('')}</div></section>` : ''}
       <p><button type="button" class="jump" data-expand="${a.id}">${openGroups.has(a.id) ? 'Collapse' : 'List'} these ${g.views.length} slots in the table</button></p>`;
@@ -408,8 +464,8 @@ function renderDetail(){
   const v = viewById.get(selected.id), s = v.s;
   let h = `<div class="dhead"><p class="kicker">Capture slot</p><h3>${esc(dayLabel(s.t))} ${timeMin(s.t)} ${tzAbbr()}</h3><p class="sub">capture_datetime ${isoOut(s.t)}</p></div>`;
   const pTxt = s.mag && s.mag.pr != null ? prCell(s.mag.pr) + (LBL.p_units ? ' ' + esc(LBL.p_units) : '') : nodata;
-  h += `<section id="d-data"><h4>Readings</h4><div class="stats">${stat(esc(LBL.level), s.mag ? lvlCell(s.mag.lvl) : nodata)}${stat(esc(LBL.primary), pTxt)}${stat('Compressor', compCell(s.comp))}</div>
-    <p class="src">${DATA.sources.mag ? (s.mag ? `${DATA.sources.mag} row found` : `No row in ${DATA.sources.mag}`) + '. ' : 'No readings for this period. '}${DATA.sources.edu ? (s.comp == null ? `No row in ${DATA.sources.edu}` : `${DATA.sources.edu} row found`) + '.' : ''}</p></section>`;
+  h += `<section id="d-data"><h4>Readings</h4><div class="stats">${stat(esc(LBL.level), s.mag ? lvlCell(s.mag.lvl) : nodata)}${stat(esc(LBL.primary), pTxt)}${stat('Compressor', compCell(s.comp, s.comp_b))}${ALT ? stat(esc(ALT_LBL), compCell(s.alt)) : ''}</div>
+    <p class="src">${DATA.sources.mag ? (s.mag ? `${DATA.sources.mag} row found` : `No row in ${DATA.sources.mag}`) + '. ' : 'No readings for this period. '}${DATA.sources.edu && DATA.sources.edu !== DATA.sources.mag ? (s.comp == null ? `No row in ${DATA.sources.edu}` : `${DATA.sources.edu} row found`) + '.' : ''}${ALT && ALT_SRC.table && ALT_SRC.table !== DATA.sources.edu && ALT_SRC.table !== DATA.sources.mag ? ' ' + (s.alt == null ? `No row in ${ALT_SRC.table}` : `${ALT_SRC.table} row found`) + '.' : ''}</p></section>`;
   h += `<section id="d-det"><h4>Detections</h4>`;
   if(!s.run) h += `<p class="nodata">No detection run evaluated this slot.</p>`;
   else {
@@ -457,7 +513,9 @@ function renderAll(){ renderSummary(); renderLanes(); renderFilters(); renderRec
 
 /* ---------- events ---------- */
 document.querySelectorAll('.seg button[data-tz]').forEach(b => b.addEventListener('click', () => {
-  TZ = b.dataset.tz;
+  const was = TZ;
+  TZ = PREFS.tz = b.dataset.tz;
+  rekey(expandedDays, dayLabel, was); rekey(expandedMonths, monthLabel, was);
   document.querySelectorAll('.seg button[data-tz]').forEach(x => x.setAttribute('aria-pressed', x === b));
   renderAll();
 }));
@@ -489,6 +547,9 @@ document.getElementById('mquick').addEventListener('click', e => {
 });
 const tbody = document.getElementById('rows');
 tbody.addEventListener('click', e => {
+  const mt = e.target.closest('tr.month');
+  if(mt){ const k = mt.dataset.month; expandedMonths.has(k) ? expandedMonths.delete(k) : expandedMonths.add(k); syncToggle();
+    renderTable(); document.querySelector(`#rows tr.month[data-month="${CSS.escape(k)}"]`)?.focus({preventScroll:true}); return; }
   const dt = e.target.closest('tr.day');
   if(dt){ const k = dt.dataset.day; expandedDays.has(k) ? expandedDays.delete(k) : expandedDays.add(k); syncToggle();
     renderTable(); document.querySelector(`#rows tr.day[data-day="${CSS.escape(k)}"]`)?.focus({preventScroll:true}); return; }
@@ -506,28 +567,35 @@ tbody.addEventListener('click', e => {
 tbody.addEventListener('keydown', e => {
   if(e.target.closest('.mkr')) return;
   if(e.key !== 'Enter' && e.key !== ' ') return;
-  const tr = e.target.closest('tr.run,tr.group,tr.ghead,tr.day'); if(!tr) return;
+  const tr = e.target.closest('tr.run,tr.group,tr.ghead,tr.day,tr.month'); if(!tr) return;
   e.preventDefault(); tr.click();
 });
 document.getElementById('detail').addEventListener('click', e => {
   const j = e.target.closest('[data-jump]');
-  if(j){ const id = +j.dataset.jump; expandedDays.add(dayLabel(new Date(id))); syncToggle();
+  if(j){ const id = +j.dataset.jump; expandedDays.add(dayLabel(new Date(id))); if(MONTHLY) expandedMonths.add(monthLabel(new Date(id))); syncToggle();
     if(!viewById.has(id) || !document.querySelector(`#rows tr[data-s="${id}"]`)){ for(const [gid, g] of groupById) if(g.views.some(v => v.s.id === id)) openGroups.add(gid); }
     select('s', id, 'data'); document.querySelector(`#rows tr[data-s="${id}"]`)?.scrollIntoView({block:'center'}); return; }
   const x = e.target.closest('[data-expand]');
   if(x){ const id = +x.dataset.expand; openGroups.has(id) ? openGroups.delete(id) : openGroups.add(id); refresh(); }
 });
 document.querySelectorAll('.seg button[data-clock]').forEach(b => b.addEventListener('click', () => {
-  H24 = b.dataset.clock === '24';
+  H24 = PREFS.h24 = b.dataset.clock === '24';
   document.querySelectorAll('.seg button[data-clock]').forEach(x => x.setAttribute('aria-pressed', x === b));
   renderAll();
 }));
+// Carried prefs may differ from the defaults the markup was built with.
+if(prefs){
+  document.querySelectorAll('.seg button[data-tz]').forEach(x => x.setAttribute('aria-pressed', x.dataset.tz === TZ));
+  document.querySelectorAll('.seg button[data-clock]').forEach(x => x.setAttribute('aria-pressed', (x.dataset.clock === '24') === H24));
+}
 const allDays = () => [...new Set(slots.map(sl => dayLabel(sl.t)))];
-const allOpen = () => allDays().every(d => expandedDays.has(d));
+const allMonths = () => MONTHLY ? [...new Set(slots.map(sl => monthLabel(sl.t)))] : [];
+const allOpen = () => allDays().every(d => expandedDays.has(d)) && allMonths().every(m => expandedMonths.has(m));
 function syncToggle(){ const b = document.getElementById('toggleDays'); const open = allOpen();
   b.textContent = open ? 'Collapse all' : 'Expand all'; b.setAttribute('aria-pressed', open); }
 document.getElementById('toggleDays').addEventListener('click', () => {
-  if(allOpen()) expandedDays.clear(); else allDays().forEach(d => expandedDays.add(d));
+  if(allOpen()){ expandedDays.clear(); expandedMonths.clear(); }
+  else { allDays().forEach(d => expandedDays.add(d)); allMonths().forEach(m => expandedMonths.add(m)); }
   syncToggle(); renderTable();
 });
 renderAll();
@@ -538,4 +606,4 @@ document.querySelectorAll('.copy').forEach(b => b.addEventListener('click', asyn
   catch { const r = document.createRange(); r.selectNodeContents(document.getElementById(b.dataset.copy)); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); b.textContent = 'Selected, press Ctrl+C'; }
   setTimeout(() => b.textContent = 'Copy', 2000);
 }));
-})();
+};

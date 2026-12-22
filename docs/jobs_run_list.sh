@@ -19,9 +19,9 @@ npm run report -- customer                               # same thing, generic f
 # ---------------------------------------------------------------------------
 # Customer summary — one customer's Magnet Health Summary PDF
 # ---------------------------------------------------------------------------
-# C009816 Trinity Health · C0051 INTELAS
+# C009816 Trinity Health · C0051 INTELAS · Piedmont C0137
 npm run report:customer -- --customer C0051 --period 6mo
-npm run report:customer -- --customer C009816 --period 6mo --email
+npm run report:customer -- --customer C0137 --period 6mo --email
 npm run report:customer -- --customer C0137 --period 30d
 npm run report:customer -- --customer C0137 --period 7d --email
 
@@ -76,6 +76,51 @@ npm run report:fleet -- --period 30d --email
 # so give it several minutes.
 
 # ---------------------------------------------------------------------------
+# System Activity pages — add-on to customer and fleet summaries
+# ---------------------------------------------------------------------------
+
+npm run report:customer -- --customer C0137 --period 6mo --system-pages            # build only
+npm run report:customer -- --customer C0137 --period 6mo --system-pages --email    # + send
+npm run report:customer -- --customer C0137 --period 6mo --pages-audience internal # internal copy
+npm run report:customer -- --customer C0137 --period 6mo --pages-format pages      # one file per system
+npm run report:fleet -- --period 6mo --system-pages
+
+# --system-pages adds ONE interactive HTML file covering every flagged
+# system (needs attention, data issue, or could not be analyzed): a
+# dashboard listing them with the summary's status, and for each its alert
+# detections, notifications and readings over the summary's period. Healthy
+# and limited-coverage systems are not listed. Open it in a web browser.
+# --pages-format pages gives the old one-file-per-system form instead.
+#
+# Two copies:
+#   external — the customer copy: every Avante user scrubbed (by address,
+#              name, or staff role). Default on a customer job.
+#   internal — Avante staff kept and grouped under "Avante", marked Internal
+#              everywhere (file names: ...-Activity-Internal-...). Default
+#              on the fleet job.
+# --pages-audience internal|external picks one instead of the default.
+#
+# PILOT: emailing pages is only allowed to matt.teixeira@, joe.anello@ and
+# jonathan.pope@avantehs.com (the list is in incident/page_policy.js) —
+# anything else is refused before the run starts. Internal pages only ever
+# go to @avantehs.com addresses. Build-only runs (no --email) are not gated.
+#
+# The file lands in sme_reports/out/. With --email it is zipped and rides on
+# the summary email; a batch over one email's 12 MB is split into parts, each
+# its own file listing every system, parts 2..N as follow-up emails. Summary
+# jobs only — not sme_brief / customer-briefs.
+#
+# Rough size, 6mo: Piedmont (C0137) 25 systems, one 31 MB file, ~2.2 MB zip,
+# ~40 s. Fleet 108 systems, one ~130 MB file, ~10 MB zip.
+#
+# Set "system_pages": true (or "internal" / "external") on a job in
+# jobs.config.json to make it the default for that job.
+#
+# Scheduled runs: set options on the alert.sme_reports row (customer_summary
+# or fleet_summary only), e.g. {"system_pages": true}. Try it first with:
+npm start sme_report -- --config 1 --dry-run
+
+# ---------------------------------------------------------------------------
 # Flags
 # ---------------------------------------------------------------------------
 
@@ -86,6 +131,9 @@ npm run report:fleet -- --period 30d --email
 #   --email              send it (to defaults.recipients in the config)
 #   --no-email           build only — the default, useful to override a job
 #                        whose config sets "email": true
+#   --system-pages       customer_summary and fleet_summary jobs — add a System
+#                        Activity page per flagged system (see above)
+#   --pages-audience <a> internal | external copies (implies --system-pages)
 #   --config <path>      a different job config file
 #   --list               list jobs and exit
 #
@@ -135,3 +183,6 @@ npm run check:config
 npm run check:compute
 npm run check:fleet      # renders and MEASURES real page geometry (Chromium)
 npm run check:chart
+npm run check:system-pages   # activity pages + Avante scrub — no database (Chromium)
+
+## -- INTELAS: C0051 -- LEE HEALTH: C027932 --  Piedmont HealthCare: C0137 -- Trinity Health: C009816

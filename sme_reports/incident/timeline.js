@@ -17,6 +17,9 @@ const { esc } = require("../render/fleet_page");
 // Both show only recipients associated with the system's customer.
 
 const CLIENT_JS = fs.readFileSync(path.join(__dirname, "timeline.client.js"), "utf8");
+// A standalone page's one payload, mounted on load. The System Activity app
+// (system_app.js) mounts per view instead.
+const MOUNT_JS = "mountTimeline(JSON.parse(document.getElementById('timeline-data').textContent));";
 const AVANTE = /avante/i;
 const ORG_BY_DOMAIN = { "crothall.com": "Crothall", "intelashealth.com": "Intelas" };
 const SOURCES = { mag: "mag.ge_mm3", edu: "edu.v3" };
@@ -499,7 +502,8 @@ ${queries
 </div>
 <footer class="foot"><div class="wrap"><span>Avante · Moving Healthcare Forward</span><span>${esc(sys)} · ${esc(id.site_name)} · Prepared by Remote Solutions</span></div></footer>
 <script type="application/json" id="timeline-data">${JSON.stringify(payload).replace(/</g, "\\u003c")}</script>
-<script>${CLIENT_JS}</script>
+<script>${CLIENT_JS}
+${MOUNT_JS}</script>
 </body>
 </html>
 `;
@@ -518,6 +522,18 @@ const CSS = `
 *,*::before,*::after{box-sizing:border-box}
 body{margin:0; background:var(--bg); color:var(--ink); font-family:"Helvetica Neue",Helvetica,Arial,sans-serif; font-size:14.5px; line-height:1.5; font-variant-numeric:tabular-nums}
 .wrap{max-width:1360px; margin:0 auto; padding:0 24px}
+/* Footer pinned to the bottom of a tall window when the content is short:
+   the page is a column at least the window's height and the main block
+   (the body's own .wrap) takes the slack. width:100% keeps the centered,
+   max-width wrap exactly as wide as in block layout (auto margins would
+   otherwise shrink a flex item to its content). */
+body{min-height:100vh; display:flex; flex-direction:column}
+body>.wrap{flex:1 0 auto; width:100%}
+/* The activity app's #app wrap stays empty with JavaScript off; then its
+   <noscript> notice takes the slack instead, so the notice sits under the
+   header rather than at the bottom of a tall window. */
+body>.wrap:empty{flex:0 0 auto}
+body>noscript{flex:1 0 auto}
 code{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace; font-size:12.5px}
 
 /* Avante brand header: logo, document label, the tri-color band */
@@ -564,7 +580,7 @@ svg .thr{stroke-dasharray:5 4;stroke-width:1.3}
 svg .thr.high{stroke:var(--high)} svg .thr.med{stroke:var(--med)}
 svg .pline{fill:none;stroke:var(--blue);stroke-width:1.8;stroke-linejoin:round}
 svg .lline{fill:none;stroke:var(--navy);stroke-width:1.5;stroke-linejoin:round}
-svg .con{fill:var(--ok)} svg .coff{fill:var(--high)}
+svg .con{fill:var(--ok)} svg .coff{fill:var(--high)} svg .bk{fill-opacity:.45}
 svg .sechead{fill:var(--fill)}
 svg .secrule{stroke:var(--line);stroke-width:1}
 svg .sect{font-size:12.5px;font-weight:700;letter-spacing:.1em;fill:var(--blue)}
@@ -631,7 +647,7 @@ tr[aria-expanded="true"] .exp{transform:rotate(90deg)}
 .split > .detailpane{grid-column:2;grid-row:2}
 .leftcol table{min-width:520px}
 .detailpane{position:sticky;top:12px;max-height:calc(100vh - 24px);overflow:auto;padding:18px 20px}
-@media (max-width:960px){.split{grid-template-columns:1fr}.split > .tabletools,.split > .leftcol,.split > .detailpane{grid-column:1;grid-row:auto}.detailpane{position:static;max-height:none}}
+@media (max-width:960px){.split{grid-template-columns:minmax(0,1fr)}.split > .tabletools,.split > .leftcol,.split > .detailpane{grid-column:1;grid-row:auto}.detailpane{position:static;max-height:none}}
 tr.sel td{background:var(--band)}
 tr.sel td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
 td.mk{white-space:nowrap}
@@ -654,6 +670,9 @@ td.num,th.num{text-align:right;white-space:nowrap}
 .legend{list-style:none;padding:0;margin:14px 0;display:grid;gap:8px;font-size:13.5px}
 .legend li{display:flex;align-items:center;gap:8px}
 .legend .mkr{cursor:default}
+.legend .mkr:empty{min-width:28px;padding:0}
+.legend .mkr.grey:empty{box-shadow:inset 0 0 0 1px var(--line)}
+.legend-note{font-size:12.5px;color:var(--muted);margin:-6px 0 14px;max-width:52ch}
 .jump{font-weight:700;padding:6px 12px}
 .kicker{margin:0 0 2px;font-size:11.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--blue);font-weight:700}
 .dhead .sub{margin:2px 0 0;font-size:12.5px;color:var(--muted)}
@@ -673,16 +692,20 @@ td.num,th.num{text-align:right;white-space:nowrap}
 .misslist{list-style:none;padding:0;margin:0;display:grid;gap:6px}
 .misslist code{color:var(--muted)}
 .nbs{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}
-tr.day{cursor:pointer}
-tr.day th{user-select:none}
+tr.day,tr.month{cursor:pointer}
+tr.day th,tr.month th{user-select:none}
 tr.day:hover th{background:#E2E9F0}
-tr.day .exp{display:inline-block;width:14px;color:var(--blue);transition:transform .15s}
-tr.day[aria-expanded="true"] .exp{transform:rotate(90deg)}
-tr.day:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+tr.day .exp,tr.month .exp{display:inline-block;width:14px;color:var(--blue);transition:transform .15s}
+tr.day[aria-expanded="true"] .exp,tr.month[aria-expanded="true"] .exp{transform:rotate(90deg)}
+tr.day:focus-visible,tr.month:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+tr.month th{text-align:left;padding:16px 14px 10px;background:var(--panel);font-weight:800;font-size:16px;color:var(--head);border-bottom:1.5px solid var(--navy)}
+tr.month:hover th{background:var(--hover)}
+tr.month[aria-expanded="false"] th{border-bottom-color:var(--line)}
+tr.day.in th{padding-left:34px}
 .dsum{margin-left:10px;font-size:12.5px;font-weight:400;color:var(--muted)}
 .dmk{margin-left:10px}
 .dmk .mkr{cursor:inherit;height:20px;min-width:20px;font-size:11.5px}
-@media (prefers-reduced-motion:reduce){tr.day .exp,td.t .exp{transition:none}}
+@media (prefers-reduced-motion:reduce){tr.day .exp,tr.month .exp,td.t .exp{transition:none}}
 
 .hypothesis{padding:18px 22px;border:1.5px solid var(--light);border-left:5px solid var(--blue)}
 .hypothesis h3{margin:8px 0 0;font-size:18px;font-weight:800;color:var(--head)}
@@ -712,5 +735,5 @@ tr.day:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 @media (max-width:640px){.wrap{padding:0 14px}.hdr .logo{height:36px}}
 `;
 
-// CSS and CLIENT_JS are shared with the activity page (system_page.js).
-module.exports = { build_timeline, CSS, CLIENT_JS };
+// CSS, CLIENT_JS and MOUNT_JS are shared with the activity page (system_page.js).
+module.exports = { build_timeline, CSS, CLIENT_JS, MOUNT_JS };

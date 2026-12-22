@@ -19,6 +19,8 @@ npm run report:customer -- --customer C0137 --period 6mo
 npm run report:sme      -- --system SME19034 --period 6mo
 npm run report:customer-briefs -- --customer C0137 --period 7d   # every brief, one zip email
 npm run report:fleet    -- --period 6mo
+npm run report:sme      -- --system SME21284 --from "2026-10-09 14:00" --to "2026-10-11 18:00"
+npm run report:sme      -- --system SME21284 --to 2026-10-12 --period 7d   # the 7 days before
 npm run report -- customer                           # any job by name
 ```
 
@@ -29,7 +31,9 @@ to fire while you are deciding what it should say.
 
 | Flag | Effect |
 |---|---|
-| `--period <spec>` | `7d`, `30d`, `90d`, `6mo`, or a plain day count |
+| `--period <spec>` | `7d`, `30d`, `90d`, `6mo`, or a plain day count — the rolling period ending today (drops any window the job config sets) |
+| `--from <when>` / `--to <when>` | an explicit window — see [Windows](#windows) |
+| `--tz <zone>` | the zone `--from`/`--to` are read in when they carry no `Z` or offset (default `America/New_York`) |
 | `--customer <id>` | customer_summary and sme_brief jobs — overrides the scope (for a brief job it replaces any explicit system list) |
 | `--system <SME#####>` | repeatable, comma lists accepted; narrows a brief job's systems (or a customer-scoped job to an explicit set) |
 | `--out-dir <path>` | where documents are written |
@@ -69,9 +73,9 @@ for instance — and run them by name.
 
 | Job kind | What it produces | Extra keys |
 |---|---|---|
-| `customer_summary` | one scoped Magnet Health Summary PDF (customer-facing wording, scope stated on the cover) | exactly one of `customer_id`, `site_ids`, `system_ids`; `exclude`, `exclude_note`, `system_pages` |
+| `customer_summary` | one scoped Magnet Health Summary PDF (customer-facing wording, scope stated on the cover) | exactly one of `customer_id`, `site_ids`, `system_ids`; `exclude`, `exclude_note`, `system_pages`, `system_pages_format` |
 | `sme_brief` | one Magnet Health Brief PDF + HTML per system | exactly one of `customer_id` (every mag system under the customer), `system_ids`; `zip` (bundle an emailed batch into one archive at any size — batches over 4 PDFs zip regardless) |
-| `fleet_summary` | the internal fleet document over every mag-processed system | `exclude`, `exclude_note`, `system_pages` |
+| `fleet_summary` | the internal fleet document over every mag-processed system | `exclude`, `exclude_note`, `system_pages`, `system_pages_format` |
 
 Common settings: `period`, `recipients`, `cc_list`, `email`, `out_dir`,
 `archive` (keep a dated copy of a brief in `archive/`), `summary_pdf` (add
@@ -110,6 +114,77 @@ inside a `window`, wherever `lookback_days` was accepted:
 request error, not a precedence rule between two numbers that may
 disagree.
 
+## Windows
+
+A report can cover any two instants instead of a period ending today.
+
+```bash
+npm run report:sme -- --system SME21284 --from "2026-10-09 14:00" --to "2026-10-11 18:00"
+npm run report:customer -- --from 2026-10-01 --to 2026-10-31          # October, Eastern days
+npm run report:sme -- --system SME21284 --to 2026-10-12T17:00 --period 7d
+npm run report:fleet -- --from 2026-10-09T18:00Z --to 2026-10-11T22:00Z
+```
+
+| Given | Window |
+|---|---|
+| `--from` + `--to` | exactly those bounds |
+| `--to` (+ the job's or `--period`'s period) | the period counting back from `--to` |
+| `--from` alone | from then through today |
+| neither | the rolling period ending today (unchanged) |
+
+- **A date is a whole day** (`2026-10-09` = that day's midnight to
+  midnight); **a date-time is that exact instant** (`2026-10-09T14:00`,
+  `"2026-10-09 14:00"`, seconds optional).
+- **Zone:** a bound without `Z` or an offset is read in `--tz`, default
+  `America/New_York`. `--tz America/Chicago`, `--tz UTC`. A `Z` or
+  `-05:00` on the bound always wins.
+- **Refused before any work:** `--from` with `--period` (a window with a
+  start is fixed by its ends), `--tz` without a window, a bound in the
+  future, `from` not before `to`, a window under 1 hour, and anything
+  that is not one of the forms above.
+- The console line printed before the run states the window in its zone
+  **and** as UTC instants — check it there.
+
+Jobs take the same settings as `from`, `to` and `tz` keys
+(`from` + `period` in one job is an error; `from`/`to` are not allowed in
+`defaults` — a window belongs to a job). On the command line the window
+travels as a unit: `--from`/`--to` replace the job's whole window, and
+`--period` alone drops it.
+
+```jsonc
+"sme21284-event": { "kind": "sme_brief", "system_ids": ["SME21284"],
+                    "from": "2026-10-09T14:00", "to": "2026-10-11T18:00" }
+```
+
+**What the reader sees.** Every place that states the span words it the
+same way (`periods.js` `span_text`): `Oct 9 14:00 – Oct 11 18:00 ET`,
+or `Oct 1 – Oct 31 ET` for whole days, on the brief's sub-line, the
+summary cover and footers, the activity pages and both emails (the
+summary subject names the window instead of a period). The brief's chart
+headings name only the days (`OCT 9 → OCT 11`) to stay on one line, and
+the chart axis labels its ends with their UTC times (`10-09 18:00Z`)
+whenever the window does not sit on whole UTC days. Everything else in
+the brief stays UTC, as before.
+
+**Artifact names** carry the window's ends, in its zone, in place of the
+period tag — `…-Magnet-Health-20261009T1400-to-20261011T1800-<date>.pdf`,
+`…-Summary-20261001-to-20261031-<date>.pdf` — so a window can never
+overwrite, or pass for, the 30-day document from the same day.
+
+**No history records.** An explicit window never writes a records
+sidecar, even with `archive_records: true`: the archived series is the
+scheduled product's period history, and an investigation is not a point
+in it. The console line says so.
+
+**Request files** take the same bounds in `window.start` / `window.end`,
+plus an optional `window.tz` — which defaults to **UTC** there, so every
+existing request file's window is unchanged. The one difference: a
+date-time bound used to be moved silently to its day's boundary; it is
+now the instant written.
+
+The scheduled config table is unchanged — scheduled reports are always
+rolling periods.
+
 ## What a 6-month period changes
 
 Nothing in the detection rules: they are period-agnostic (RULES.md §5).
@@ -133,18 +208,52 @@ that needs attention, has a data issue, or could not be analyzed: its
 alert detections, notifications and readings over the summary's period,
 with the timeline, filters and slot table of the Anomaly Report and none
 of its interpretation (`incident/system_pages.js`,
-`PLAN-FLEET-SYSTEM-PAGES.md`). Pages are customer-facing: every Avante
-user is scrubbed before anything is counted. They land in the out dir;
-with `--email` they are zipped and ride on the summary email, split into
-"part n/N" follow-up emails when one zip would exceed the message limit.
+`PLAN-FLEET-SYSTEM-PAGES.md`). They land in the out dir; with `--email`
+they are zipped and ride on the summary email, split into "part n/N"
+follow-up emails when one zip would exceed the message limit. When every
+To/CC address is `@avantehs.com` and the app's HTML is 5 MB or less, the
+HTML itself is attached instead of the zip (`output/activity_attachment.js`).
+
+Two formats (`PLAN-SYSTEM-ACTIVITY-APP.md`):
+
+| Format | What the reader gets |
+|---|---|
+| `app` (default) | **one HTML file**, `Avante-<scope>-System-Activity[-Internal]-<period>-<date>.html`: a dashboard of every flagged system (the summary's status and order, totals, a find box); selecting a system opens its activity view, with links back and to the previous/next system. Works offline, straight from the zip. A batch over one email's budget is split into parts; each part lists every system and links its own. |
+| `pages` | one HTML file per system, `Avante-<system>-Activity[-Internal]-<period>-<date>.html` — the original form, kept for one release as a fallback. |
+
+`--pages-format app|pages` (job key `"system_pages_format"`) picks one and,
+like `--pages-audience`, implies `--system-pages`.
+
+Two audiences (`incident/page_policy.js`):
+
+| Audience | What it shows | Default for |
+|---|---|---|
+| `external` | the customer copy — every Avante user (address, name, staff role, or access to 5+ customers) scrubbed before anything is counted | `customer_summary` |
+| `internal` | every recipient, Avante staff grouped under "Avante"; marked Internal in the header, title and file name (`…-Activity-Internal-…`) | `fleet_summary` |
+
+`--system-pages` (job key `"system_pages": true`) takes the summary's
+default; `--pages-audience internal|external` (job key
+`"system_pages": "internal"`) names one.
+
+**Pilot gate:** while the pages are in pilot, a run that EMAILS them may
+address only the pilot list in `incident/page_policy.js` — today
+`matt.teixeira@`, `joe.anello@` and `jonathan.pope@avantehs.com` (To and
+CC); anything else is
+refused before any work. Internal pages may only ever go to
+`@avantehs.com` addresses. Build-only runs are not gated.
 
 ```bash
-npm run report:customer -- --customer C0137 --system-pages            # build only
-npm run report:customer -- --customer C0137 --system-pages --email    # + send
+npm run report:customer -- --customer C0137 --system-pages                         # customer copies, build only
+npm run report:customer -- --customer C0137 --system-pages --email                 # + send
+npm run report:customer -- --customer C0137 --pages-audience internal --email      # internal copies
+npm run report:fleet -- --system-pages --email                                     # fleet: internal copies
+npm run report:customer -- --customer C0137 --pages-format pages                   # one file per system instead
 ```
 
-A 6-month customer summary (43 systems, 21 pages) takes ~30 s on top of
-the summary; pages are ~0.9–2.4 MB each and zip ~3× smaller.
+A 6-month customer summary (Piedmont, 25 flagged systems) builds its app in
+~40 s end to end: one 31 MB file, a 2.2 MB zip, dashboard ready in ~1 s.
+The 6-month fleet (108 systems) is one ~130 MB file in one ~10 MB zip;
+its dashboard is ready in ~3 s and its largest system opens in ~2.5 s.
 
 ## Checks
 

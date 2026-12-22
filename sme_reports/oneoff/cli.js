@@ -6,6 +6,7 @@ const path = require("path");
 
 const { parse_oneoff_args, overrides_of, USAGE } = require("./args");
 const { load_job_config, apply_overrides, build_request, describe_job } = require("./config");
+const { span_text } = require("../periods");
 
 // One-off report runner: `npm run report -- <job> [flags]`.
 //
@@ -69,15 +70,21 @@ const print_outcome = (job, batch) => {
   for (const f of batch.failures) lines.push(`FAILED ${f.system_id}: ${f.message}`);
   if (batch.activity) {
     const a = batch.activity;
-    lines.push(`activity pages: ${a.pages.length} of ${a.selected.length} flagged systems`);
-    for (const p of a.pages) lines.push(`  ${p.system_id}: ${p.path}`);
+    if (a.format === "app") {
+      // One file per part, each listing every flagged system.
+      lines.push(`activity app (${a.audience}): ${a.pages.length} of ${a.selected.length} flagged systems in ${a.zips.length} file${a.zips.length === 1 ? "" : "s"}`);
+      for (const z of a.zips) lines.push(`  part ${z.part}/${z.parts} (${z.systems.length} systems): ${z.app}`);
+    } else {
+      lines.push(`activity pages (${a.audience}): ${a.pages.length} of ${a.selected.length} flagged systems`);
+      for (const p of a.pages) lines.push(`  ${p.system_id}: ${p.path}`);
+    }
     for (const f of a.page_failures) lines.push(`  PAGE FAILED ${f.system_id}: ${f.message}`);
     for (const z of a.zips) lines.push(`  zip ${z.part}/${z.parts}: ${z.removed ? `${z.filename} (sent, removed)` : z.path}`);
   }
   const counts =
     `${batch.results.length} system${batch.results.length === 1 ? "" : "s"} analyzed` +
     (batch.failures.length ? `, ${batch.failures.length} failed` : "") +
-    ` · ${job.period.label} period` +
+    ` · ${job.window ? `window ${span_text(job.window, { year: true })}` : `${job.period.label} period`}` +
     (job.email ? "" : " · nothing emailed");
   console.log(`\n${counts}`);
   for (const l of lines) console.log(`  ${l}`);
@@ -113,6 +120,10 @@ const main = async () => {
   const run_log = await makeAppRunLog();
   try {
     const batch = await run_request_object(run_log, raw);
+    // The per-run HTML snapshot (system_pages.js) exists only to be
+    // attached; the send removes it. With nothing emailed it would sit in
+    // the out dir as an unlisted duplicate of the app, so it goes here.
+    if (batch.activity) for (const z of batch.activity.zips) if (z.snapshot) fs.rmSync(z.snapshot, { force: true });
     print_outcome(job, batch);
     // A per-system failure inside a batch is isolated by design, but a
     // hand-run job that produced nothing at all should not exit 0 — the
