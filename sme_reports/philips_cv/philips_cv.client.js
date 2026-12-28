@@ -27,7 +27,7 @@ const q2 = (n, d, scale = 1) => {
 const GROUP_NAME = { acquisition: 'acquisition', connectivity: 'connectivity', detector: 'detector', generator: 'generator', imaging: 'imaging', mechanics: 'mechanics',
   power_io: 'power and I/O', remote_service: 'remote service', service: 'service', software: 'software', os: 'Windows (OS)', other: 'other' };
 const BAND_NAME = { pcv_error_storm: 'error storm', pcv_warning_storm: 'warning storm', pcv_xray_not_possible: 'X-ray not possible', pcv_tube_generator_fault: 'tube / generator',
-  pcv_mains_power_fault: 'mains power', pcv_ippc_disk_failures: 'IP-PC disk', pcv_archive_failures: 'archive', pcv_tube_changed: 'tube changed' };
+  pcv_mains_power_fault: 'mains power', pcv_ippc_disk_failures: 'IP-PC disk', pcv_archive_failures: 'archive', pcv_tube_changed: 'tube or generator changed' };
 const human = d => d === '' ? 'all' : String(d).replace(/_/g, ' ').trim();
 const covDays = (v, a, b) => count(v.data, a, b);
 
@@ -178,7 +178,7 @@ function codeTable(t, title, withType){
     (t.rows.length > t.top ? `<details class="allcodes"><summary>All ${n0(t.rows.length)} codes in the period</summary><div class="scroll"><table class="codes">${codeHead(withType)}<tbody>${codeRows(t.rows, t.total, withType)}</tbody></table></div></details>` : '');
 }
 //@@panel-keys@@
-const PANELS = ['coverage', 'use', 'errors', 'codes', 'events', 'xray', 'generator', 'detector', 'mechanics', 'connectivity', 'ippc', 'inventory'];
+const PANELS = ['coverage', 'findings', 'use', 'errors', 'codes', 'events', 'xray', 'generator', 'detector', 'mechanics', 'connectivity', 'ippc', 'inventory'];
 //@@panels@@
 const PANEL = {
   coverage(v, a, b){
@@ -190,6 +190,10 @@ const PANEL = {
       stat('Not exact', ex + ne ? `${q2(ne, ex + ne, 100)}%` : '—', `${n0(ne)} of ${n0(ex + ne)} counted seconds`),
       stat('Lower bounds', n0(lb), 'split / edge seconds')
     ], covStrip(v, a, b) + '<p class="note">Not exact: seconds that overlapping exports did not give exactly once (resolved, added, split or edge). Split and edge counts are lower bounds; the counts on this page are not adjusted for them.</p>');
+  },
+  // only for a system without the errors panel (model.js FINDINGS_PANEL)
+  findings(v, a, b){
+    return box('Findings timeline', 'device days', [stat('Findings', n0(v.bands.filter(d => d.to >= a && d.from <= b).length), 'open at some point in the period')], bandsChart(v, a, b));
   },
   use(v, a, b){
     const st = ['pcv.run', 'pcv.exposure_run', 'pcv.fluoro_start'].map(m => evStat(v, a, b, m)).filter(Boolean);

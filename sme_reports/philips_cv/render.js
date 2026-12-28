@@ -70,6 +70,7 @@ function dashboard(model) {
   const all = [...model.reporting, ...model.not_reporting];
   const open = { high: 0, medium: 0, low: 0, info: 0 };
   for (const r of all) for (const sv of SEV) open[sv] += r.open[sv];
+  const open_total = open.high + open.medium + open.low + open.info;
   const head = `<thead><tr><th scope="col">System</th><th scope="col">Model</th><th scope="col">Site / customer</th><th scope="col">Last data</th><th scope="col">Open findings</th>
           <th scope="col" class="num">Runs / covered day (30 d)</th><th scope="col" class="num">Errors / covered day (30 d)</th><th scope="col" class="num">X-ray not possible (30 d)</th>
           <th scope="col" class="num">Generator faults (30 d)</th><th scope="col" class="num">Remote link down (30 d)</th><th scope="col" class="num">Not exact (all)</th><th scope="col">Clock</th><th scope="col" class="num">Counted seconds</th></tr></thead>`;
@@ -84,7 +85,7 @@ ${[
   tile("Reporting", n0(model.reporting.length), "data in the last 7 device days"),
   tile("Not reporting", n0(model.not_reporting.length), "data, but none in the last 7 device days", model.not_reporting.length ? "warn" : ""),
   tile("Polled, no data", n0(nd.length), "no export has reached the database", nd.length ? "warn" : ""),
-  tile("Open findings", n0(open.high + open.medium + open.low), `${open.high} high · ${open.medium} medium · ${open.low} low${open.info ? ` · ${open.info} info` : ""}`, open.high ? "bad" : ""),
+  tile("Open findings", n0(open_total), `${open.high} high · ${open.medium} medium · ${open.low} low · ${open.info} info`, open.high ? "bad" : ""),
   tile("Configured, not polled", n0(np.length), "EventLog configured, polling off"),
   tile("Not configured", n0(nc.length), "Philips CV/IR systems in inventory")
 ].join("\n")}
@@ -131,7 +132,7 @@ ${model.not_reporting.map(fleet_row).join("\n")}
   <div class="method">
     <h2>How the columns are computed</h2>
     <p>${esc(K1)} Device times are shown as stored. This report's snapshot was taken at ${esc(utc(model.snapshot_at))}. Where a system's newest record is dated after that moment read as UTC, its clock is at least that far ahead (a record cannot be written in the future), and the Clock column says so. Philips systems log local time, so an offset is visible only when the clock is well ahead; "no offset visible" does not mean the clock is right.</p>
-    <p>The source is the Philips EventLog, exported daily. Most rows are Information, so a quiet day still has thousands of rows: a day without data means no export covers it, not a quiet day. Coverage per device day is the union of the exports' time spans: full (every second, and the device has logged past the day), partial, or no data. A covered day is full or partial. Each system's columns end on its last data day D. Runs and errors per covered day: X-ray runs and error-log entries over the 30 device days ending on D, divided by the covered days in that window. X-ray not possible, generator faults and remote link down (link not connected, or the remote service agent crashed): entries over the same window; "not logged" means the system has never logged that event. Not exact: the share of counted seconds, over all history, that overlapping exports did not give exactly once (resolved, added, split or edge; split and edge counts are lower bounds; counts are not adjusted).</p>
+    <p>The source is the Philips EventLog, exported daily. Most rows are Information, so a quiet day still has thousands of rows: a day without data means no export covers it, not a quiet day. Coverage per device day is the union of the exports' time spans: full (every second, and the device has logged past the day), partial, or no data. A covered day is full or partial. Each system's columns, charts and findings end on its last data day D: the newest device day with rows or covered by an export, also when a device clock runs ahead of this report (the findings rules use the same days). Runs and errors per covered day: X-ray runs and error-log entries over the 30 device days ending on D, divided by the covered days in that window. X-ray not possible, generator faults and remote link down (link not connected, or the remote service agent crashed): entries over the same window; "not logged" means the system has never logged that event. Not exact: the share of counted seconds, over all history, that overlapping exports did not give exactly once (resolved, added, split or edge; split and edge counts are lower bounds; counts are not adjusted).</p>
     <p>Internal: for Avante staff. Code labels are the reviewed Philips wording, or "&lt;group&gt; code &lt;n&gt;" where no label is reviewed. Tubes, generators and X-ray units are numbered per system by when they were first seen; serial numbers are never shown. Findings are the stored results of the Philips CV rules (internal only), as of each system's last data; a system that stopped sending keeps its findings as they were, with the day its data runs through. "Same day at this site" marks the same finding opened on the same device day on another system at the same site, which points to a site cause (mains power, the network) rather than the system. The columns, daily series, code tables, coverage and inventory on this page, and the findings it shows, were checked against independent SQL (philips_cv/verify.js). The stored rule evidence inside finding cards is shown as the rule recorded it, not recomputed.</p>
   </div>
 </template>`;
@@ -179,7 +180,7 @@ function system_view(v, i, order, model) {
   const stale = h.group === "not_reporting";
   const inv = v.inv;
   const cur = (xs) => xs.filter((x) => x.current).map((x) => x.value);
-  const open_n = h.open.high + h.open.medium + h.open.low;
+  const open_n = h.open.total, attention_n = h.open.attention; // the tile counts every open finding; attention sets the colour (review CV6B P3-4)
   const card_opts = { observed_label: (f) => OBSERVED[f.finding_key] || "Observed", display: with_labels(model.codes), device_days: true, after_facts: site_mark(model.on_page) };
   const tiles = [
     tile("Last data", dlong(h.last_day), `${stale ? "not reporting" : "reporting"} · coverage ${esc(COV[h.last_cov] || h.last_cov)} · newest ${esc(dev_ts(h.last_at))}`, stale ? "warn" : ""),
@@ -187,7 +188,7 @@ function system_view(v, i, order, model) {
     tile("Errors / covered day", h.errors ? n2(h.errors.per_day) : "—", h.errors ? `${n0(h.errors.n)} entries in ${h.errors.covered_days} covered days (30 d)` : "not logged by this system"),
     tile("Not exact", pct(a.pct), `${n0(a.not_exact)} of ${n0(a.total)} counted seconds (all history); split / edge ${n0(a.split + a.edge)} are lower bounds`, a.pct >= 1 ? "warn" : ""),
     tile("Software", esc(cur(inv.sw).join(", ") || "—"), inv.sw.length > 1 ? `${inv.sw.length} versions seen` : "one version seen"),
-    tile("Open findings", n0(open_n), `${h.open.high} high · ${h.open.medium} medium · ${h.open.low} low${h.open.info ? ` · ${h.open.info} info` : ""}`, h.open.high ? "bad" : open_n ? "warn" : ""),
+    tile("Open findings", n0(open_n), `${h.open.high} high · ${h.open.medium} medium · ${h.open.low} low · ${h.open.info} info`, h.open.high ? "bad" : attention_n ? "warn" : ""),
     tile("Part changes", n0(inv.changes.length), inv.changes.length ? inv.changes.map((c) => `${esc(c.value)} first seen ${dlong(c.day)}`).join(" · ") : "no tube or generator change seen", inv.changes.length ? "warn" : ""),
     tile("Clock", h.clock_ahead_min ? `≥ ${n0(h.clock_ahead_min)} min ahead` : "—",
       h.clock_ahead_min ? `the newest record is dated ${n0(h.clock_ahead_min)} min after this report's snapshot (${esc(utc(model.snapshot_at))}). ${esc(K1)}` : `no offset visible in the data (not proof the clock is right). ${esc(K1)}`, h.clock_ahead_min ? "warn" : "")

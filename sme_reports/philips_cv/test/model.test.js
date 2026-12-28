@@ -43,6 +43,13 @@ function raw(extra = {}) {
   };
 }
 
+// findings (CV-6b): a stored row as api.philips_cv_findings_v gives it
+const F = (sid, key, sev, status, od, extra = {}) => ({
+  system_id: sid, source: "philips_cv", finding_key: key, label: key, category: "reliability", description: "d", customer_visible: false,
+  status, severity: sev, opened_at: `${od}T00:00:00Z`, resolved_at: status === "open" ? null : `${extra.rd}T00:00:00Z`, data_through: day(39),
+  window_start: `${od}T00:00:00Z`, window_end: `${M.dstr(M.dnum(od) + 7)}T00:00:00Z`, window_from: od, window_to: M.dstr(M.dnum(od) + 6),
+  observed: 3, baseline: null, evidence: { opened_day: od, resolved_day: extra.rd ?? null, trip_days: 2, last: { day: od, top_codes: [{ code: "510032770", n: 3 }] } }, ...extra.row
+});
 test("fleet columns divide by covered days; no-data days count as neither data nor zero", () => {
   const m = M.build_model(raw(), { as_of: day(40) });
   const r = m.reporting[0];
@@ -85,11 +92,20 @@ test("system view: coverage strip, data mask, groups, tube table, inventory chan
   assert.deepStrictEqual(v.codes["30d"].rows[0], ["510032770", 58, 29, "E"]);
 });
 
-test("data after as_of is ignored; as_of before the snapshot refused", () => {
-  const x = raw();
-  x.daily.push({ system_id: "S1", day: day(60), m: "pcv.run", dim: "", n: 99 });
+test("every stored device day is used, as the rules do: a clock ahead, a quiet covered day; as_of before the snapshot refused", () => {
+  // review CV6B P2-2: one cutoff for counts, charts, cards and bands
+  const x = raw({ findings: [F("S1", "pcv_error_storm", "medium", "open", day(41))] });
+  x.daily.push({ system_id: "S1", day: day(41), m: "pcv.run", dim: "", n: 99 }); // a clock ahead of the snapshot day 40
+  x.coverage.push({ system_id: "S1", day: day(40), covered: 86400, state: "full", n_exact: 0, n_resolved: 0, n_added: 0, n_split: 0, n_edge: 0 });
+  x.coverage.push({ system_id: "S1", day: day(41), covered: 86400, state: "full", n_exact: 10, n_resolved: 0, n_added: 0, n_split: 0, n_edge: 0 });
+  x.coverage.push({ system_id: "S1", day: day(42), covered: 3600, state: "partial", n_exact: 0, n_resolved: 0, n_added: 0, n_split: 0, n_edge: 0 }); // quiet: no rows
   const m = M.build_model(x, { as_of: day(40) });
-  assert.strictEqual(m.reporting[0].last_day, day(39));
+  const r = m.reporting[0], v = m.views.S1;
+  assert.strictEqual(r.last_day, day(42), "the last covered day, after the last counted day");
+  assert.strictEqual(v.nd, 43);
+  assert.strictEqual(v.ev["pcv.run"][41], 99, "the day after as_of is drawn");
+  assert.deepStrictEqual(v.bands.map((b) => [b.from, b.to]), [[41, 42]], "the band of a finding opened after as_of is drawn");
+  assert.strictEqual(r.open.attention, 1);
   assert.throws(() => M.build_model(x, { as_of: day(39) }), /before the snapshot day/);
 });
 
@@ -114,13 +130,6 @@ test("privacy guard: serial hashes, unit hashes, inventory rows in daily, addres
   assert.match(P.check(raw({ inventory_v: [{ system_id: "S1", field: "host", value: "x" }] })).join("\n"), /unknown field/);
 });
 
-// findings (CV-6b): a stored row as api.philips_cv_findings_v gives it
-const F = (sid, key, sev, status, od, extra = {}) => ({
-  system_id: sid, source: "philips_cv", finding_key: key, label: key, category: "reliability", description: "d", customer_visible: false,
-  status, severity: sev, opened_at: `${od}T00:00:00Z`, resolved_at: status === "open" ? null : `${extra.rd}T00:00:00Z`, data_through: day(39),
-  window_start: `${od}T00:00:00Z`, window_end: `${M.dstr(M.dnum(od) + 7)}T00:00:00Z`, window_from: od, window_to: M.dstr(M.dnum(od) + 6),
-  observed: 3, baseline: null, evidence: { opened_day: od, resolved_day: extra.rd ?? null, trip_days: 2, last: { day: od, top_codes: [{ code: "510032770", n: 3 }] } }, ...extra.row
-});
 // two systems with data at one site (10), a third at another site (20)
 function fleet3(findings) {
   const r = raw();
@@ -183,6 +192,60 @@ test("findings: cards show device days, never UTC instants; the mark links syste
   assert.match(html, /Nov 11, 2026 – Nov 17, 2026 \(device days\)/);
   assert.match(html, /Same day at this site:<\/b> <a href="#S2">S2<\/a>/);
   assert.match(html, /<th scope="col">Open findings<\/th>/);
+});
+
+test("findings: an info-only open finding is counted in the tiles; a system without the errors panel gets a findings panel", () => {
+  // review CV6B P3-3, P3-4
+  const x = fleet3([F("S1", "pcv_tube_changed", "info", "open", day(30))]);
+  x.capabilities = x.capabilities.filter((c) => !(c.system_id === "S1" && c.metric_key === "pcv.error"));
+  const m = M.build_model(x, { as_of: day(40) });
+  const v = m.views.S1;
+  assert.ok(!v.panels.includes("errors") && v.panels.includes("findings"), "the findings panel stands in for the errors panel");
+  assert.ok(!m.views.S2.panels.includes("findings"), "not for a system that has the errors panel");
+  const { html } = build_philips_cv_page(m);
+  // the whole tile, from its own <div class="tile..."> to its sub-line
+  const tile = (h, from) => { const k = h.indexOf('<div class="k">Open findings</div>', from); const a = h.lastIndexOf('<div class="tile', k); return h.slice(a, h.indexOf("</div></div>", k) + 12); };
+  assert.match(tile(html, 0), /<div class="v">1<\/div><div class="s">0 high · 0 medium · 0 low · 1 info<\/div>/, "fleet tile");
+  const sys = html.indexOf('<template id="view-S1">');
+  assert.match(tile(html, sys), /^<div class="tile"><div class="k">Open findings<\/div><div class="v">1<\/div>/, "system tile: 1, not coloured (info is not attention)");
+  assert.doesNotMatch(tile(html, sys), /tile warn|tile bad/);
+});
+
+test("inventory: a change is a serial first seen after the first serial of either field (the pcv_tube_changed rule)", () => {
+  // review CV6B P3-5: a generator first reported three days after the tube, then a second generator
+  const inv = M.inventory_view([
+    { field: "tube_serial", value: "tube 1", ordinal: 1, first_seen: `${day(0)}T08:00:00`, last_seen: `${day(39)}T08:00:00`, current: true },
+    { field: "generator_serial", value: "generator 1", ordinal: 1, first_seen: `${day(3)}T08:00:00`, last_seen: `${day(20)}T08:00:00`, current: false },
+    { field: "generator_serial", value: "generator 2", ordinal: 2, first_seen: `${day(21)}T08:00:00`, last_seen: `${day(39)}T08:00:00`, current: true }
+  ]);
+  assert.deepStrictEqual(inv.changes, [{ what: "generator", value: "generator 1", day: day(3) }, { what: "generator", value: "generator 2", day: day(21) }]);
+  // a biplane reporting two tubes from day 1: no change
+  assert.deepStrictEqual(M.inventory_view([
+    { field: "tube_serial", value: "tube 1", ordinal: 1, first_seen: `${day(0)}T08:00:00`, last_seen: `${day(9)}T08:00:00`, current: true },
+    { field: "tube_serial", value: "tube 2", ordinal: 2, first_seen: `${day(0)}T09:00:00`, last_seen: `${day(9)}T08:00:00`, current: true }
+  ]).changes, []);
+});
+
+test("verify: evidence codes missing from the catalog and missing from the page are reported apart", () => {
+  // review CV6B P3-8
+  const { evidence_code_check } = require("../verify");
+  const catalog = new Map([["1", {}], ["2", {}]]);
+  assert.deepStrictEqual(evidence_code_check(["1", "2", "730999900"], catalog, { 1: {} }), { not_in_catalog: ["730999900"], not_listed: ["2"] });
+  assert.deepStrictEqual(evidence_code_check(["1"], catalog, { 1: {} }), { not_in_catalog: [], not_listed: [] });
+});
+
+test("privacy: the os:<source> vocabulary is the writer's, exactly", () => {
+  // review CV6B P2-1
+  const { OS_SOURCES, OS_DIMS } = require("../os_sources");
+  const writer = path.resolve(__dirname, "..", "..", "..", "..", "hhm_rpp_philips", "insight", "philips_cv", "labels_reviewed.js");
+  if (fs.existsSync(writer)) assert.deepStrictEqual([...require(writer).OS_SOURCES].sort(), [...OS_SOURCES].sort(), "equal to the writer's list");
+  assert.ok(OS_DIMS.has("os:other"));
+  const storm = (c) => { const f = F("S1", "pcv_error_storm", "medium", "open", day(30)); f.evidence.last.top_codes = [{ code: c, n: 110 }]; f.evidence.first = { top_codes: [{ code: c, n: 110 }] }; return f; };
+  for (const c of ["os:.NET Runtime", "os:MSSQL$SQLEXPRESS", "os:Philips.PmsIxr.Misc.Private.PdsAd.PdsAdapterService", "os:other"]) assert.deepStrictEqual(P.check_evidence([storm(c)]), [], c);
+  assert.match(P.check_evidence([storm("os:Example Free Text")]).join(""), /not a reviewed os:<source>/);
+  assert.deepStrictEqual(P.check(raw({ codes: [{ code: "os:Philips.PmsIxr.Misc.Private.PdsAd.PdsAdapterService", label: "os code os:Philips.PmsIxr.Misc.Private.PdsAd.PdsAdapterService" }],
+    daily: [{ system_id: "S1", day: day(1), m: "pcv.error", dim: "os:Philips.PmsIxr.Misc.Private.PdsAd.PdsAdapterService", n: 1 }] })), [], "the dotted Philips service in daily and codes");
+  assert.match(P.check(raw({ daily: [{ system_id: "S1", day: day(1), m: "pcv.error", dim: "os:Bogus Source", n: 1 }] })).join(""), /not a reviewed os:<source>/);
 });
 
 test("privacy: finding evidence outside the reviewed vocabulary is refused", () => {

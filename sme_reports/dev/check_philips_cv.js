@@ -131,6 +131,22 @@ if (R.site_a) {
   const tpl = base.html.slice(base.html.indexOf(`<template id="view-${R.site_a}">`));
   assert.ok(tpl.slice(0, tpl.indexOf("</template>")).includes(`Same day at this site:</b> <a href="#${R.site_b}">${R.site_b}</a>`), "the site pair is marked and linked");
 }
+// a system without the errors panel but with a finding (review CV6B P3-3): one early, resolved tube change
+const nosid = order.find((sid) => model.views[sid].bands.length);
+const nd0 = model.views[nosid].d0, ndOpen = M.dstr(M.dnum(nd0) + 1), ndRes = M.dstr(M.dnum(nd0) + 4);
+const noerr_raw = {
+  ...FX,
+  capabilities: FX.capabilities.filter((c) => !(c.system_id === nosid && (c.metric_key === "pcv.error" || c.metric_key === "pcv.warning"))),
+  findings: [...FX.findings.filter((f) => f.system_id !== nosid), {
+    system_id: nosid, source: "philips_cv", finding_key: "pcv_tube_changed", label: "Philips CV tube or generator changed", category: "tube", description: "d", customer_visible: false,
+    status: "resolved", severity: "info", opened_at: `${ndOpen}T00:00:00Z`, resolved_at: `${ndRes}T00:00:00Z`, data_through: ndRes, window_start: `${ndOpen}T00:00:00Z`, window_end: `${ndRes}T00:00:00Z`,
+    window_from: ndOpen, window_to: M.dstr(M.dnum(ndRes) - 1), observed: null, baseline: null,
+    evidence: { opened_day: ndOpen, resolved_day: ndRes, field: "generator_serial", ordinal: 2, first_seen_day: ndOpen, first_serial_day: nd0 }
+  }]
+};
+const noerr_model = M.build_model(noerr_raw, { as_of: AS_OF });
+assert.ok(noerr_model.views[nosid].panels.includes("findings") && !noerr_model.views[nosid].panels.includes("errors"), "the findings panel replaces the errors panel");
+const noerr = build_philips_cv_page(noerr_model);
 const PANEL_TITLES = Object.fromEntries(M.PANELS.map((p) => [p.key, p.label]));
 // capabilities removed: the busiest system without its use and mechanics metrics
 const drop = ["pcv.run", "pcv.exposure_run", "pcv.fluoro_start", "pcv.procedure", "pcv.collision"];
@@ -285,6 +301,28 @@ const panel_titles = (page) => page.$$eval(".panels > section > h2", (h) => h.ma
     assert.ok(!(await panel_titles(p2)).includes("Use"), "no Use panel");
     assert.deepStrictEqual(e2, []);
     await p2.close();
+
+    // the findings panel without the errors panel: drawn in "all", empty in a period after the event
+    {
+      const f5 = path.join(dir, "no-errors.html");
+      fs.writeFileSync(f5, noerr.html);
+      const p5 = await browser.newPage();
+      const e5 = [];
+      p5.on("pageerror", (e) => e5.push(e.message));
+      await p5.goto(`file://${f5}#${nosid}`, { waitUntil: "load" });
+      await p5.waitForSelector(".panels > section");
+      await p5.click('.periodbar .seg button[data-period="all"]');
+      assert.ok((await panel_titles(p5)).includes("Findings timeline"), "findings panel shown");
+      assert.ok(!(await panel_titles(p5)).includes("Errors and warnings"), "no errors panel");
+      const t = await p5.$eval('.panels', (e) => e.textContent);
+      assert.ok(t.includes("tube or generator changed"), "the band names the part as the rule does");
+      assert.strictEqual((await p5.$$('.panels svg[aria-label="Findings in the period"] rect.bandr')).length, 1, "the band is drawn in all history");
+      await p5.click('.periodbar .seg button[data-period="30d"]');
+      assert.ok((await p5.$eval('.panels', (e) => e.textContent)).includes("No finding was open in the period."), "outside the event: no band");
+      await fits_phone(p5, "findings panel");
+      assert.deepStrictEqual(e5, []);
+      await p5.close();
+    }
 
     // labels and dims with markup stay text in every system view and period
     const f4 = path.join(dir, "label-tainted.html");

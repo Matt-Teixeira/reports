@@ -6,8 +6,11 @@
 // deterministic for a given snapshot and as-of date.
 //
 // Days are device wall-clock days ('YYYY-MM-DD', Q45), handled as integer day
-// numbers (ct/model.js helpers). Data on a device day after as_of (a clock
-// running ahead) is ignored.
+// numbers (ct/model.js helpers). Every stored device day is used, also one
+// after as_of (a clock running ahead): the Philips findings rules evaluate
+// every covered day (hhm_rpp_philips findings/load.js), so the page uses the
+// same days, and its counts, charts, cards, bands and marks share one cutoff
+// (review CV6B P2-2). as_of sets only the reporting window and the name.
 //
 // Most Philips rows are Information (§11.1): a quiet day still has thousands
 // of rows, so a day without facts is not the signal; COVERAGE is (an export
@@ -15,14 +18,15 @@
 // whose coverage state is full or partial; rates divide by covered days,
 // never calendar days, and a no-data day is never drawn as zero.
 //
-// Fleet columns (§11.2 item 4), D = the system's last data day (the newest
-// day with a daily row):
+// Fleet columns (§11.2 item 4), D = the system's last data day: the newest
+// day with a daily row or with coverage (a covered day without rows is a
+// quiet day, which the rules also evaluate; review CV6B P2-2):
 //   runs / covered day    pcv.run over D-29..D / covered days in D-29..D;
 //   errors / covered day  pcv.error, the same way;
 //   X-ray not possible, generator faults, remote link down (pcv.remote_link
 //   dims not_connected + psa_died): sums over D-29..D;
 //   null when the system never logs the metric (capabilities).
-//   not exact: all history up to as_of, the share of counted seconds whose
+//   not exact: all history, the share of counted seconds whose
 //   status is not exact (resolved, added, split, edge; Q36, Q65);
 //   coverage of the last data day; clock lower bound;
 //   open findings by severity (CV-4, api.philips_cv_findings_v).
@@ -86,6 +90,10 @@ const PANELS = [
   { key: "ippc", label: "Imaging PC", metrics: ["pcv.ippc"] },
   { key: "inventory", label: "Inventory", metrics: ["pcv.inventory"] }
 ];
+// The findings bands are drawn in the errors panel; a system without it
+// (no error or warning metric) but with a finding gets this panel instead
+// (review CV6B P3-3).
+const FINDINGS_PANEL = { key: "findings", label: "Findings timeline" };
 // Event metrics carried as one total series per day.
 const EVENT_METRICS = ["pcv.error", "pcv.warning", "pcv.event", "pcv.run", "pcv.exposure_run", "pcv.fluoro_start", "pcv.procedure",
   "pcv.xray_not_possible", "pcv.user_msg", "pcv.generator_fault", "pcv.collision", "pcv.connectivity", "pcv.remote_link", "pcv.ippc"];
@@ -107,14 +115,13 @@ function group_of(codes, code) {
 
 // ------------------------------------------------------------ per-system index
 
-function index_system(raw, system_id, T) {
+function index_system(raw, system_id) {
   const mine = (rows) => rows.filter((r) => r.system_id === system_id);
   const cells = new Map(); // metric -> dim -> day -> n
   const vals = new Map(); // valued metric -> dim -> day -> { min, max, sum, n, last }
   const daynums = new Set();
   for (const c of mine(raw.daily)) {
     const d = dnum(c.day);
-    if (d > T) continue;
     daynums.add(d);
     if (!cells.has(c.m)) cells.set(c.m, new Map());
     const byDim = cells.get(c.m);
@@ -128,16 +135,18 @@ function index_system(raw, system_id, T) {
     }
   }
   const cov = new Map(); // day -> coverage row
-  for (const r of mine(raw.coverage)) { const d = dnum(r.day); if (d <= T) cov.set(d, r); }
+  for (const r of mine(raw.coverage)) cov.set(dnum(r.day), r);
   const days = [...daynums].sort((a, b) => a - b);
   const cdays = [...cov.keys()].sort((a, b) => a - b);
+  const covered_last = cdays.filter((d) => cov.get(d).state !== "no_data").pop();
   return {
-    system_id, T, cells, vals, cov,
+    system_id, cells, vals, cov,
     caps: new Set(mine(raw.capabilities).map((c) => c.metric_key)),
     inventory: mine(raw.inventory_v),
     findings: mine(raw.findings || []).filter((f) => f.source === "philips_cv"),
     first_day: Math.min(days.length ? days[0] : Infinity, cdays.length ? cdays[0] : Infinity),
-    last_day: days.length ? days[days.length - 1] : null
+    // null without a daily row: the system is not on the page (as before)
+    last_day: days.length ? Math.max(days[days.length - 1], covered_last ?? -Infinity) : null
   };
 }
 
@@ -162,7 +171,7 @@ function per_covered(ix, m, D) {
   return { n, covered_days: cd, per_day: cd ? r2(n / cd) : null };
 }
 function sum_30d(ix, m, D, dimPred = null) { return ix.caps.has(m) ? event_sum(ix, m, D - 29, D, dimPred) : null; }
-// Seconds per status over all coverage days up to as_of.
+// Seconds per status over all coverage days.
 function accuracy(ix) {
   const t = { exact: 0, resolved: 0, added: 0, split: 0, edge: 0 };
   for (const r of ix.cov.values()) {
@@ -238,17 +247,18 @@ function tube_tables(ix, d0, L) {
   }
   return out;
 }
-// Inventory (Q61): serials only as ordinals ("tube 1"); a unit first seen
-// after its field's first day is a change ("tube changed on <day>").
+// Inventory (Q61): serials only as ordinals ("tube 1"). A change is a serial
+// first seen after the system's first serial report of either field, the
+// pcv_tube_changed rule's definition (hhm_rpp_philips findings/rules.js;
+// review CV6B P3-5): a generator first reported after the tube is a change.
 function inventory_view(rows) {
   const by = (f) => rows.filter((r) => r.field === f).slice().sort((a, b) => a.ordinal - b.ordinal || cmp(a.value, b.value));
   const item = (r) => ({ value: r.value, first: String(r.first_seen).slice(0, 10), last: String(r.last_seen).slice(0, 10), current: !!r.current });
   const changes = [];
-  for (const [f, what] of [["tube_serial", "tube"], ["generator_serial", "generator"]]) {
-    const u = by(f);
-    if (!u.length) continue;
-    const first = u.reduce((m, r) => (String(r.first_seen) < m ? String(r.first_seen) : m), String(u[0].first_seen)).slice(0, 10);
-    for (const r of u) if (String(r.first_seen).slice(0, 10) > first) changes.push({ what, value: r.value, day: String(r.first_seen).slice(0, 10) });
+  const serials = [["tube_serial", "tube"], ["generator_serial", "generator"]].flatMap(([f, what]) => by(f).map((r) => ({ what, r })));
+  if (serials.length) {
+    const first = serials.map(({ r }) => String(r.first_seen).slice(0, 10)).sort()[0];
+    for (const { what, r } of serials) if (String(r.first_seen).slice(0, 10) > first) changes.push({ what, value: r.value, day: String(r.first_seen).slice(0, 10) });
   }
   changes.sort((a, b) => cmp(a.day, b.day) || cmp(a.what, b.what) || cmp(a.value, b.value));
   return {
@@ -372,8 +382,8 @@ function build_model(raw, { as_of }) {
   const marks = site_marks((raw.findings || []).filter((f) => f.source === "philips_cv"), site);
   const rows = [], views = {};
   for (const system_id of [...summary.keys()].sort()) {
-    const ix = index_system(raw, system_id, T);
-    if (ix.last_day === null) continue; // no data day up to as_of
+    const ix = index_system(raw, system_id);
+    if (ix.last_day === null) continue; // no daily row
     const L = ix.last_day;
     const s = summary.get(system_id);
     const last_cov = ix.cov.get(L);
@@ -387,11 +397,10 @@ function build_model(raw, { as_of }) {
       accuracy: accuracy(ix), open: open_findings(ix), clock_ahead_min: clock_ahead(s.ahead_min)
     };
     rows.push(row);
-    views[system_id] = {
-      ...system_view(ix, codes), header: row,
-      bands: finding_bands(ix.findings.slice().sort(band_order), ix.first_day, L),
-      findings: ix.findings.slice().sort(finding_order).map(pcv_finding(marks))
-    };
+    const sv = system_view(ix, codes);
+    const bands = finding_bands(ix.findings.slice().sort(band_order), ix.first_day, L);
+    if (ix.findings.length && !sv.panels.includes("errors")) sv.panels = [...sv.panels, FINDINGS_PANEL.key];
+    views[system_id] = { ...sv, header: row, bands, findings: ix.findings.slice().sort(finding_order).map(pcv_finding(marks)) };
   }
   const per = (r) => (r.errors && r.errors.per_day !== null ? r.errors.per_day : -1);
   const attention = (a, b) => (sev_rank(b.open.max_severity) - sev_rank(a.open.max_severity)) || (b.open.attention - a.open.attention)
@@ -420,5 +429,5 @@ function build_model(raw, { as_of }) {
 
 module.exports = {
   build_model, index_system, finding_order, band_order, site_marks, evidence_codes, per_covered, sum_30d, accuracy, clock_ahead, code_tables, proc_tables, tube_tables, inventory_view, group_of, covered_days,
-  METRICS, PANELS, EVENT_METRICS, DIM_METRICS, GROUP_METRICS, GROUPS, REMOTE_DOWN, FLEET, TOP_CODES, DEFAULT_PERIOD, PERIODS, STALE_DAYS, valid_day, dnum, dstr
+  METRICS, PANELS, FINDINGS_PANEL, EVENT_METRICS, DIM_METRICS, GROUP_METRICS, GROUPS, REMOTE_DOWN, FLEET, TOP_CODES, DEFAULT_PERIOD, PERIODS, STALE_DAYS, valid_day, dnum, dstr
 };

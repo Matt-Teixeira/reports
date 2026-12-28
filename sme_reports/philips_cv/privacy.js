@@ -14,14 +14,19 @@
 //     tube_type values are short tokens and sw_version values dotted
 //     version numbers (which the IPv4 pattern would flag, so it is skipped);
 //   - tube-counter dims are 'unit <n>/<Counter>' (no unit hash);
+//   - os:<source> error / warning dims, in daily rows and in finding
+//     evidence, are exactly the reviewed sources or os:other
+//     (os_sources.js, the writer's list): an unknown source is refused, and
+//     a reviewed one is not scanned as text (one is a dotted Philips service
+//     name, which the host pattern would flag). Review CV6B P2-1;
 //   - finding evidence (api.philips_cv_findings_v, CV-6b) uses the rules'
 //     vocabulary only: identifier keys; string values that are device days,
 //     numeric codes, closed lowercase words (dims, variants, severities,
-//     serial field names) or 'os:<source>' error dims (a Windows event
-//     source, which must not look like an address, path or host either).
+//     serial field names) or a reviewed os:<source> dim.
 //     Anything else means a rule change that needs a review before a build
 //     (hhm_rpp_philips verify-findings checks the same at the source).
 const { TEXT_SUSPECT } = require("../cv/privacy");
+const { OS_DIMS } = require("./os_sources");
 
 const HEX = /(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])\b[0-9a-f]{10,}\b/i;
 const SUSPECT = [...TEXT_SUSPECT, ["a hex hash or serial", HEX]];
@@ -47,8 +52,7 @@ const EV_KEY = /^[a-z][a-z0-9_]*$/;
 const EV_STRING = [
   /^\d{4}-\d{2}-\d{2}$/, // a device day
   /^\d{1,12}$/, // a code
-  /^[a-z][a-z0-9_]{0,40}$/, // a closed word
-  /^os:[A-Za-z][A-Za-z0-9 ._()-]{0,60}$/ // a Windows event source dim
+  /^[a-z][a-z0-9_]{0,40}$/ // a closed word
 ];
 function check_evidence(findings) {
   const out = [];
@@ -57,6 +61,7 @@ function check_evidence(findings) {
     const walk = (x, at) => {
       if (x === null || typeof x === "number" || typeof x === "boolean") return;
       if (typeof x === "string") {
+        if (x.startsWith("os:")) { if (!OS_DIMS.has(x)) out.push(`${where}: evidence ${at} is not a reviewed os:<source>`); return; }
         if (!EV_STRING.some((re) => re.test(x))) out.push(`${where}: evidence ${at} holds text outside the reviewed vocabulary`);
         else suspect(`${where}: evidence ${at}`, x, out);
         return;
@@ -79,13 +84,25 @@ function check_evidence(findings) {
 // Returns the problems (empty when clean).
 function check(raw) {
   const out = [];
-  for (const c of raw.codes || []) suspect(`code ${c.code} label`, label_text(c.label), out);
+  for (const c of raw.codes || []) {
+    // an os:<source> code: its key must be reviewed, and its fail-closed label names the key
+    if (String(c.code).startsWith("os:")) {
+      if (!OS_DIMS.has(c.code)) { out.push(`code ${c.code}: not a reviewed os:<source>`); continue; }
+      suspect(`code ${c.code} label`, c.label === null || c.label === undefined ? c.label : String(c.label).split(c.code).join(""), out);
+      continue;
+    }
+    suspect(`code ${c.code} label`, label_text(c.label), out);
+  }
   const dims = new Set();
   for (const r of raw.daily || []) dims.add(`${r.m}|${r.dim}`);
   for (const k of [...dims].sort()) {
     const [m, dim] = k.split("|");
     if (m === "pcv.tube_counter" && !/^unit \d{1,3}\/[A-Za-z]+$/.test(dim)) out.push(`daily ${m} dim is not 'unit <n>/<Counter>'`);
     if (m === "pcv.inventory") out.push("daily carries pcv.inventory rows (the view leaves them out)");
+    if (dim.startsWith("os:") && (m === "pcv.error" || m === "pcv.warning")) {
+      if (!OS_DIMS.has(dim)) out.push(`daily ${m} dim is not a reviewed os:<source>`);
+      continue;
+    }
     suspect(`daily ${m} dim`, dim, out);
   }
   for (const r of raw.inventory_v || []) {
