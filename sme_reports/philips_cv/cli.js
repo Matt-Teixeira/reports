@@ -10,8 +10,6 @@
 // (default out: sme_reports/out). --as-of defaults to the snapshot's UTC day,
 // and only that day is accepted (ct/cli.js resolve_as_of).
 // Not emailed and not scheduled (§11.2 item 2): share the file.
-// Until migration 011 is applied on prod: PHILIPS_CV_INLINE_VIEWS=1 (dev only,
-// philips_cv/data.js).
 
 const fs = require("fs");
 const path = require("path");
@@ -49,7 +47,7 @@ async function main() {
   fs.writeFileSync(file, html);
   const mb = Buffer.byteLength(html) / 1e6;
   console.log(`${file}
-  as of ${model.as_of} (snapshot ${new Date(raw.snapshot_at).toISOString()})${process.env.PHILIPS_CV_INLINE_VIEWS === "1" ? " [dev: view bodies inlined from 011]" : ""}; ${model.reporting.length} reporting, ${model.not_reporting.length} not reporting, ${model.polled_no_data.length} polled without data, ${model.not_polled.length} configured not polled, ${model.not_configured.length} not configured
+  as of ${model.as_of} (snapshot ${new Date(raw.snapshot_at).toISOString()}); ${model.reporting.length} reporting, ${model.not_reporting.length} not reporting, ${model.polled_no_data.length} polled without data, ${model.not_polled.length} configured not polled, ${model.not_configured.length} not configured
   ${mb.toFixed(2)} MB; load ${((t1 - t0) / 1000).toFixed(1)} s, build ${((Date.now() - t1) / 1000).toFixed(1)} s`);
   if (mb > 10) { console.error("over the 10 MB budget (§11.5)"); process.exitCode = 1; }
 }

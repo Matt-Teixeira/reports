@@ -13,7 +13,14 @@
 //   - inventory values are 'tube <n>' / 'generator <n>' for serial fields,
 //     tube_type values are short tokens and sw_version values dotted
 //     version numbers (which the IPv4 pattern would flag, so it is skipped);
-//   - tube-counter dims are 'unit <n>/<Counter>' (no unit hash).
+//   - tube-counter dims are 'unit <n>/<Counter>' (no unit hash);
+//   - finding evidence (api.philips_cv_findings_v, CV-6b) uses the rules'
+//     vocabulary only: identifier keys; string values that are device days,
+//     numeric codes, closed lowercase words (dims, variants, severities,
+//     serial field names) or 'os:<source>' error dims (a Windows event
+//     source, which must not look like an address, path or host either).
+//     Anything else means a rule change that needs a review before a build
+//     (hhm_rpp_philips verify-findings checks the same at the source).
 const { TEXT_SUSPECT } = require("../cv/privacy");
 
 const HEX = /(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])\b[0-9a-f]{10,}\b/i;
@@ -36,6 +43,39 @@ function suspect(where, v, out) {
   for (const [what, re] of SUSPECT) if (re.test(String(v))) out.push(`${where}: looks like it carries ${what}`);
 }
 
+const EV_KEY = /^[a-z][a-z0-9_]*$/;
+const EV_STRING = [
+  /^\d{4}-\d{2}-\d{2}$/, // a device day
+  /^\d{1,12}$/, // a code
+  /^[a-z][a-z0-9_]{0,40}$/, // a closed word
+  /^os:[A-Za-z][A-Za-z0-9 ._()-]{0,60}$/ // a Windows event source dim
+];
+function check_evidence(findings) {
+  const out = [];
+  for (const f of findings) {
+    const where = `${f.system_id} ${f.finding_key}`;
+    const walk = (x, at) => {
+      if (x === null || typeof x === "number" || typeof x === "boolean") return;
+      if (typeof x === "string") {
+        if (!EV_STRING.some((re) => re.test(x))) out.push(`${where}: evidence ${at} holds text outside the reviewed vocabulary`);
+        else suspect(`${where}: evidence ${at}`, x, out);
+        return;
+      }
+      if (Array.isArray(x)) { x.forEach((y, i) => walk(y, `${at}[${i}]`)); return; }
+      if (typeof x === "object") {
+        for (const [k, v] of Object.entries(x)) {
+          if (!EV_KEY.test(k)) out.push(`${where}: evidence key ${at}.<key> is not an identifier`);
+          walk(v, `${at}.${k}`);
+        }
+        return;
+      }
+      out.push(`${where}: evidence ${at} has an unexpected type`);
+    };
+    walk(f.evidence, "evidence");
+  }
+  return out;
+}
+
 // Returns the problems (empty when clean).
 function check(raw) {
   const out = [];
@@ -56,6 +96,7 @@ function check(raw) {
     else if (r.value !== null) out.push(`${where}: unknown field with a value`);
     suspect(where, r.value, out);
   }
+  out.push(...check_evidence(raw.findings || []));
   return out;
 }
 
@@ -64,4 +105,4 @@ function assert_clean(raw, what) {
   if (problems.length) throw new Error(`${what}: not written, the privacy guard found ${problems.length} problem(s); review before building:\n  ${problems.slice(0, 20).join("\n  ")}`);
 }
 
-module.exports = { check, assert_clean, SUSPECT, HEX, label_text };
+module.exports = { check, check_evidence, assert_clean, SUSPECT, HEX, label_text };

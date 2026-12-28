@@ -3,18 +3,20 @@
 // one read-only REPEATABLE READ transaction).
 //
 //   node sme_reports/philips_cv/tools/build_fixture.js [--as-of YYYY-MM-DD]
-//   (until migration 011 is on prod: PHILIPS_CV_INLINE_VIEWS=1, dev only)
 //
 // Writes philips_cv/test/fixtures/philips_cv_fixture.json.gz (gzip,
 // deterministic). The systems (Q67): the busiest (most X-ray runs), a
 // biplane (two current tubes), the one with the most no-data days, plus one
-// system that is not reporting when there is one; all of their history. The
-// fleet lists (configured, polled, not configured) are kept whole so every
-// dashboard group is covered.
+// system that is not reporting when there is one, and (CV-6b) two systems
+// at one site with the same finding opened on the same day (the "same day at
+// this site" mark) when there are such; all of their history and findings.
+// The fleet lists (configured, polled, not configured) are kept whole so
+// every dashboard group is covered.
 //
 // Privacy (§11.3): every system id is masked as SME00001.. (in id order);
-// site, customer, city, state and cus_sys_id become placeholders. The tool
-// refuses to write when philips_cv/privacy.js finds a problem.
+// site ids become ordinals (in id order) and site, customer, city, state and
+// cus_sys_id placeholders. The tool refuses to write when
+// philips_cv/privacy.js finds a problem.
 const fs = require("fs");
 const zlib = require("zlib");
 const path = require("path");
@@ -47,7 +49,16 @@ function pick(raw) {
   for (const r of raw.daily) if (!last.has(r.system_id) || r.day > last.get(r.system_id)) last.set(r.system_id, r.day);
   const cut = new Date(Date.parse(`${raw.snapshot_day}T00:00:00Z`) - 6 * 864e5).toISOString().slice(0, 10);
   const stale = [...last.entries()].filter(([s, d]) => d < cut && ![busiest, biplane, nodata].includes(s)).sort((a, b) => (a[1] < b[1] ? 1 : -1)).map((x) => x[0])[0];
-  return { busiest, biplane, nodata, stale };
+  // the first same-site, same-key, same-opened-day pair (by key, day, ids)
+  const site = new Map(raw.identity.map((r) => [r.system_id, r.site_id]));
+  const pairs = [];
+  for (const f of raw.findings) for (const g of raw.findings) {
+    if (f.system_id < g.system_id && f.finding_key === g.finding_key && site.get(f.system_id) != null && site.get(f.system_id) === site.get(g.system_id)
+      && (f.evidence || {}).opened_day && f.evidence.opened_day === (g.evidence || {}).opened_day) pairs.push([f.finding_key, f.evidence.opened_day, f.system_id, g.system_id]);
+  }
+  pairs.sort((x, y) => (x.join("|") < y.join("|") ? -1 : 1));
+  const pair = pairs[0] || [];
+  return { busiest, biplane, nodata, stale, site_a: pair[2], site_b: pair[3] };
 }
 
 (async () => {
@@ -65,18 +76,21 @@ function pick(raw) {
     const mk = (s) => mask.get(s);
     const sys = (r) => keep.has(r.system_id);
     const ms = (r) => ({ ...r, system_id: mk(r.system_id) });
-    const anon = (r) => ({ system_id: mk(r.system_id), model: r.model ?? null, cus_sys_id: null, site_name: `Site ${mk(r.system_id).slice(3)}`,
+    const site_ids = [...new Set(raw.identity.map((r) => r.site_id).filter((x) => x !== null && x !== undefined))].sort((a, b) => a - b);
+    const site_k = new Map(site_ids.map((x, i) => [x, i + 1]));
+    const anon = (r) => ({ system_id: mk(r.system_id), site_id: site_k.get(r.site_id) ?? null, model: r.model ?? null, cus_sys_id: null,
+      site_name: site_k.has(r.site_id) ? `Site ${site_k.get(r.site_id)}` : null,
       city: null, state: null, customer_name: `Customer ${String.fromCharCode(65 + (Number(mk(r.system_id).slice(3)) % 26))}` });
     const fx = {
-      note: `Philips CV viewer fixture from prod (read-only), as of ${as_of}. Counts, closed-vocabulary dims, reviewed code labels, inventory ordinals and days only; system ids masked, identity names are placeholders.`,
+      note: `Philips CV viewer fixture from prod (read-only), as of ${as_of}. Counts, closed-vocabulary dims, reviewed code labels, inventory ordinals, finding evidence (codes, closed words, counts, days) and days only; system and site ids masked, identity names are placeholders.`,
       roles: Object.fromEntries(Object.entries(roles).filter(([, s]) => s).map(([k, s]) => [k, mk(s)])),
       as_of, snapshot_day: raw.snapshot_day, snapshot_at: raw.snapshot_at,
       summary: raw.summary.filter(sys).map(ms), daily: raw.daily.filter(sys).map(ms), coverage: raw.coverage.filter(sys).map(ms),
-      capabilities: raw.capabilities.filter(sys).map(ms), inventory_v: raw.inventory_v.filter(sys).map(ms),
+      capabilities: raw.capabilities.filter(sys).map(ms), inventory_v: raw.inventory_v.filter(sys).map(ms), findings: raw.findings.filter(sys).map(ms),
       codes: raw.codes, configured: raw.configured.map(mk), polled: raw.polled.map(mk),
-      identity: raw.identity.map(anon), not_configured: raw.not_configured.map((r) => { const x = anon(r); return { system_id: x.system_id, modality: r.modality, model: r.model, site_name: x.site_name, customer_name: x.customer_name }; })
+      identity: raw.identity.map(anon), not_configured: raw.not_configured.map((r) => { const x = anon({ ...r, site_id: null }); return { system_id: x.system_id, modality: r.modality, model: r.model, site_name: `Site of ${x.system_id}`, customer_name: x.customer_name }; })
     };
-    for (const k of ["summary", "daily", "coverage", "capabilities", "inventory_v", "identity", "not_configured"]) {
+    for (const k of ["summary", "daily", "coverage", "capabilities", "inventory_v", "findings", "identity", "not_configured"]) {
       fx[k].sort((x, y) => (x.system_id < y.system_id ? -1 : x.system_id > y.system_id ? 1 : 0));
     }
     fx.configured.sort(); fx.polled.sort();
@@ -85,7 +99,7 @@ function pick(raw) {
     fs.mkdirSync(path.dirname(out), { recursive: true });
     fs.writeFileSync(out, zlib.gzipSync(`${JSON.stringify(fx)}\n`, { level: 9 }));
     const n = (k) => fx[k].length;
-    console.log(`wrote ${path.relative(process.cwd(), out)}: ${(fs.statSync(out).size / 1e6).toFixed(2)} MB; as of ${as_of}; roles ${JSON.stringify(fx.roles)}; daily ${n("daily")}, coverage ${n("coverage")}, codes ${n("codes")}, configured ${n("configured")}, polled ${n("polled")}, identity ${n("identity")}, not configured ${n("not_configured")}`);
+    console.log(`wrote ${path.relative(process.cwd(), out)}: ${(fs.statSync(out).size / 1e6).toFixed(2)} MB; as of ${as_of}; roles ${JSON.stringify(fx.roles)}; daily ${n("daily")}, coverage ${n("coverage")}, findings ${n("findings")}, codes ${n("codes")}, configured ${n("configured")}, polled ${n("polled")}, identity ${n("identity")}, not configured ${n("not_configured")}`);
   } finally {
     close();
   }

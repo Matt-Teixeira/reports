@@ -26,6 +26,8 @@ const q2 = (n, d, scale = 1) => {
 };
 const GROUP_NAME = { acquisition: 'acquisition', connectivity: 'connectivity', detector: 'detector', generator: 'generator', imaging: 'imaging', mechanics: 'mechanics',
   power_io: 'power and I/O', remote_service: 'remote service', service: 'service', software: 'software', os: 'Windows (OS)', other: 'other' };
+const BAND_NAME = { pcv_error_storm: 'error storm', pcv_warning_storm: 'warning storm', pcv_xray_not_possible: 'X-ray not possible', pcv_tube_generator_fault: 'tube / generator',
+  pcv_mains_power_fault: 'mains power', pcv_ippc_disk_failures: 'IP-PC disk', pcv_archive_failures: 'archive', pcv_tube_changed: 'tube changed' };
 const human = d => d === '' ? 'all' : String(d).replace(/_/g, ' ').trim();
 const covDays = (v, a, b) => count(v.data, a, b);
 
@@ -79,6 +81,27 @@ function barsClip(v, a, b, title, stacks, cap){
   const legend = stacks.length > 1 ? legendOf(stacks.map(s => [s.color, s.name])) : '';
   const note = ` Peaks above ${n0(lim)} a day are cut at the top (▲) on ${cut} day${cut === 1 ? '' : 's'}; the busiest is ${n0(max)}. The scale top is 1.5 × the period's 95th-percentile covered day (${n0(p95)}), rounded up to an axis step; the tooltip gives every day's full count.`;
   return frame(id, title, cap + note, legend, noData(v, a, b, x, bw) + yAxis(0, lim, y) + rects.join('') + marks.join('') + xAxis(v, a, b, x));
+}
+
+// Findings as bands on the same day axis: opened day to resolved day (open:
+// to the last data day), one row each; a band outside the period is left
+// out. GE CV's chart (cv.client.js), with the Philips rule names.
+function bandsChart(v, a, b){
+  const vis = v.bands.filter(d => d.to >= a && d.from <= b);
+  if(!vis.length) return `<div class="chart"><h3>Findings in the period</h3><p class="cap">No finding was open in the period.</p></div>`;
+  const n = b - a + 1, bw = (W - ML - MR) / n, x = i => ML + (i - a) * bw, RH = 18, h = 8 + vis.length * RH;
+  const rows = vis.map((d, k) => {
+    const f = Math.max(d.from, a), t = Math.min(d.to, b), y0 = 4 + k * RH;
+    const x0 = x(f), x1 = x(t) + bw, name = `${BAND_NAME[d.key] || d.key} (${d.severity}${d.status === 'open' ? ', open' : ''})`;
+    // the label: right of the band, else left of it, else inside the plot over the band
+    const tw = name.length * 6.4;
+    const pos = x1 + 6 + tw <= W ? ['start', x1 + 6, ''] : x0 - 6 - tw >= 0 ? ['end', x0 - 6, ''] : ['start', Math.max(x0, ML) + 6, ' in'];
+    return `<rect class="bandr ${esc(d.severity)}${d.status === 'open' ? '' : ' resolved'}" x="${x0.toFixed(2)}" y="${y0 + 3}" width="${Math.max(2, x1 - x0).toFixed(2)}" height="${RH - 8}" rx="3"/>` +
+      `<text class="bandt${pos[2]}" x="${pos[1].toFixed(2)}" y="${y0 + 12}" text-anchor="${pos[0]}">${esc(name)}</text>`;
+  }).join('');
+  const id = 'c' + (++chartSeq);
+  charts.set(id, { a, b, x0: ML, bw, tip: i => { const on = vis.filter(d => d.from <= i && d.to >= i); return `<b>${longDay(v.day(i))}</b><br>${on.length ? on.map(d => `${esc(d.label)} · ${esc(d.severity)}${d.status === 'open' ? ' · open' : ''}<br><small>${esc(d.opened_day)} → ${esc(d.end_day)}${d.status === 'open' ? ' (last data)' : ''}</small>`).join('<br>') : 'no finding open'}`; } });
+  return `<div class="chart"><h3>Findings in the period</h3>${legendOf([['var(--high)', 'high'], ['var(--med)', 'medium'], ['var(--blue)', 'low']])}<div class="cw"><svg viewBox="0 0 ${W} ${h}" role="img" aria-label="Findings in the period" data-chart="${id}">${rows}</svg></div><p class="cap">Each finding from the day it opened to the day it resolved (an open finding: to the last data day), on the same device days as the charts above. Findings of one episode line up; faded bands are resolved.</p></div>`;
 }
 
 // The coverage strip: one cell per day, full / partial (hatched) / no data
@@ -196,7 +219,8 @@ const PANEL = {
       st.push(stat(label(v, m), n0(sum(all, a, b)), `${q2(sum(all, a, b), covDays(v, a, b))} per covered day${bi >= 0 && all[bi] ? ` · busiest ${longDay(v.day(bi))} (${n0(all[bi])})` : ''}`));
       out.push(barsClip(v, a, b, `${label(v, m)} per day, by group`, stacks.length ? stacks : [{ name: label(v, m), color: SERIES[0], arr: all }], `In the period: ${stacks.length ? totals(stacks, a, b) : n0(sum(all, a, b))}.`));
     }
-    return box('Errors and warnings', 'per device day', st, scaleBar() + out.join(''));
+    st.push(stat('Findings', n0(v.bands.filter(d => d.to >= a && d.from <= b).length), 'open at some point in the period'));
+    return box('Errors and warnings', 'per device day', st, scaleBar() + out.join('') + bandsChart(v, a, b));
   },
   codes(v, a, b){
     const t = v.codes[period];

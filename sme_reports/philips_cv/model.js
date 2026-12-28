@@ -24,13 +24,22 @@
 //   null when the system never logs the metric (capabilities).
 //   not exact: all history up to as_of, the share of counted seconds whose
 //   status is not exact (resolved, added, split, edge; Q36, Q65);
-//   coverage of the last data day; clock lower bound.
-// Ordered by errors per covered day until findings exist (Q59).
+//   coverage of the last data day; clock lower bound;
+//   open findings by severity (CV-4, api.philips_cv_findings_v).
+// Reporting systems are ordered most attention first (Q86, GE CV's order):
+// the highest open severity (not info), then the number of open findings
+// that are not info, then errors per covered day, then the system id.
 //
-// No findings (Q59): CV-4 adds them later.
+// Findings (CV-6b, Q86): stored rows, shown as cards (open first) and as
+// bands on the day axis, never recomputed here. Philips findings have only
+// the device wall clock (Q85): the cards show device days. A finding gets a
+// "same day at this site" mark (Q72, §12.2) when another system at the same
+// site (public.systems.site_id) has the same finding key opened on the same
+// device day: one site event (mains power) shows as one.
 
 const CT = require("../ct/model");
-const { dnum, dstr, valid_day, PERIODS, STALE_DAYS } = CT;
+const { dnum, dstr, valid_day, PERIODS, STALE_DAYS, SEVERITIES, open_findings, finding_view } = CT;
+const { finding_bands, evidence_codes } = require("../cv/model");
 
 const DEFAULT_PERIOD = "90d";
 const TOP_CODES = 10;
@@ -38,6 +47,7 @@ const ms = (t) => (t === null || t === undefined ? null : t instanceof Date ? t.
 const r1 = (x) => (x === null || x === undefined ? null : Math.round(10 * Number(x)) / 10);
 const r2 = (x) => (x === null ? null : Math.round(100 * x) / 100);
 const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const sev_rank = (s) => SEVERITIES.indexOf(s);
 
 // The 17 metrics of migration 010 (codes plan §1): labels and units, written
 // out here (the page reads no catalog table; §11.2 item 3).
@@ -125,6 +135,7 @@ function index_system(raw, system_id, T) {
     system_id, T, cells, vals, cov,
     caps: new Set(mine(raw.capabilities).map((c) => c.metric_key)),
     inventory: mine(raw.inventory_v),
+    findings: mine(raw.findings || []).filter((f) => f.source === "philips_cv"),
     first_day: Math.min(days.length ? days[0] : Infinity, cdays.length ? cdays[0] : Infinity),
     last_day: days.length ? days[days.length - 1] : null
   };
@@ -301,6 +312,46 @@ function system_view(ix, codes) {
   };
 }
 
+// ----------------------------------------------------------------- findings
+
+// Open first (highest severity first), then resolved (newest first): CT's
+// order. Philips times are device wall clock as UTC, so they order as days.
+function finding_order(a, b) {
+  if (a.status !== b.status) return a.status === "open" ? -1 : 1;
+  if (a.status === "open" && a.severity !== b.severity) return sev_rank(b.severity) - sev_rank(a.severity);
+  const ta = ms(a.status === "open" ? a.opened_at : a.resolved_at), tb = ms(b.status === "open" ? b.opened_at : b.resolved_at);
+  return tb - ta || cmp(a.finding_key, b.finding_key);
+}
+// bands: by opened day, then key
+function band_order(a, b) {
+  return cmp((a.evidence || {}).opened_day || "", (b.evidence || {}).opened_day || "") || cmp(a.finding_key, b.finding_key);
+}
+// "Same day at this site": per finding, the other systems at its site with
+// the same key opened on the same device day (sorted ids). site: system id
+// -> site_id (null when unknown: no mark).
+function site_marks(findings, site) {
+  const by = new Map();
+  for (const f of findings) {
+    const s = site.get(f.system_id), od = (f.evidence || {}).opened_day;
+    if (s === null || s === undefined || !od) continue;
+    const k = `${s}|${f.finding_key}|${od}`;
+    if (!by.has(k)) by.set(k, new Set());
+    by.get(k).add(f.system_id);
+  }
+  return (f) => {
+    const s = site.get(f.system_id), od = (f.evidence || {}).opened_day;
+    if (s === null || s === undefined || !od) return [];
+    return [...by.get(`${s}|${f.finding_key}|${od}`)].filter((x) => x !== f.system_id).sort();
+  };
+}
+// The card's fields: CT's finding_view plus the device days (Q85) and the
+// site mark.
+const pcv_finding = (marks) => (f) => ({
+  ...finding_view(f),
+  resolved_day: (f.evidence || {}).resolved_day ?? null, window_from: f.window_from ?? null, window_to: f.window_to ?? null,
+  same_site: marks(f)
+});
+
 // ------------------------------------------------------------------ model
 
 const identity_row = (id, sid) => ({
@@ -317,6 +368,8 @@ function build_model(raw, { as_of }) {
   const identity = new Map(raw.identity.map((r) => [r.system_id, r]));
   const summary = new Map(raw.summary.map((r) => [r.system_id, r]));
   const codes = new Map(raw.codes.map((c) => [c.code, c]));
+  const site = new Map(raw.identity.map((r) => [r.system_id, r.site_id ?? null]));
+  const marks = site_marks((raw.findings || []).filter((f) => f.source === "philips_cv"), site);
   const rows = [], views = {};
   for (const system_id of [...summary.keys()].sort()) {
     const ix = index_system(raw, system_id, T);
@@ -331,13 +384,19 @@ function build_model(raw, { as_of }) {
       runs: per_covered(ix, FLEET.runs, L), errors: per_covered(ix, FLEET.errors, L),
       xray: sum_30d(ix, FLEET.xray, L), generator: sum_30d(ix, FLEET.generator, L),
       remote_down: sum_30d(ix, FLEET.remote, L, (d) => REMOTE_DOWN.includes(d)),
-      accuracy: accuracy(ix), clock_ahead_min: clock_ahead(s.ahead_min)
+      accuracy: accuracy(ix), open: open_findings(ix), clock_ahead_min: clock_ahead(s.ahead_min)
     };
     rows.push(row);
-    views[system_id] = { ...system_view(ix, codes), header: row };
+    views[system_id] = {
+      ...system_view(ix, codes), header: row,
+      bands: finding_bands(ix.findings.slice().sort(band_order), ix.first_day, L),
+      findings: ix.findings.slice().sort(finding_order).map(pcv_finding(marks))
+    };
   }
   const per = (r) => (r.errors && r.errors.per_day !== null ? r.errors.per_day : -1);
-  const reporting = rows.filter((r) => r.group === "reporting").sort((a, b) => per(b) - per(a) || cmp(a.system_id, b.system_id));
+  const attention = (a, b) => (sev_rank(b.open.max_severity) - sev_rank(a.open.max_severity)) || (b.open.attention - a.open.attention)
+    || (per(b) - per(a)) || cmp(a.system_id, b.system_id);
+  const reporting = rows.filter((r) => r.group === "reporting").sort(attention);
   const not_reporting = rows.filter((r) => r.group === "not_reporting").sort((a, b) => cmp(b.last_day, a.last_day) || cmp(a.system_id, b.system_id));
   const with_data = new Set(rows.map((r) => r.system_id));
   const configured = [...new Set(raw.configured)].sort(), polled = new Set(raw.polled);
@@ -346,6 +405,7 @@ function build_model(raw, { as_of }) {
   // code labels for every code any system view lists
   const used = new Set();
   for (const v of Object.values(views)) for (const t of [v.codes, v.events]) if (t) for (const p of PERIODS) for (const r of t[p.key].rows) used.add(r[0]);
+  for (const v of Object.values(views)) for (const f of v.findings) for (const c of evidence_codes(f.evidence)) used.add(c);
   const code_index = {};
   for (const c of raw.codes.slice().sort((a, b) => cmp(a.code, b.code))) {
     if (used.has(c.code)) code_index[c.code] = { label: c.label, grp: c.grp, type: c.type ?? null, reviewed: !!c.reviewed };
@@ -359,6 +419,6 @@ function build_model(raw, { as_of }) {
 }
 
 module.exports = {
-  build_model, index_system, per_covered, sum_30d, accuracy, clock_ahead, code_tables, proc_tables, tube_tables, inventory_view, group_of, covered_days,
+  build_model, index_system, finding_order, band_order, site_marks, evidence_codes, per_covered, sum_30d, accuracy, clock_ahead, code_tables, proc_tables, tube_tables, inventory_view, group_of, covered_days,
   METRICS, PANELS, EVENT_METRICS, DIM_METRICS, GROUP_METRICS, GROUPS, REMOTE_DOWN, FLEET, TOP_CODES, DEFAULT_PERIOD, PERIODS, STALE_DAYS, valid_day, dnum, dstr
 };

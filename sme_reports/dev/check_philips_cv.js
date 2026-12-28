@@ -25,7 +25,12 @@
 //     its metrics (also with capabilities removed); the peak scale toggle
 //     cuts and restores the peaks; the dashboard filter, row click, next /
 //     previous, back, the period carried across systems, the footer lists,
-//     and a chart tooltip work.
+//     and a chart tooltip work;
+//   - findings (CV-6b): the open-findings column and tiles; one card per
+//     stored finding, in the model's order; cards in device days (no UTC
+//     instant); the "same day at this site" mark links the site pair; the
+//     findings bands are drawn, with a tooltip; finding labels and
+//     descriptions with markup stay text.
 
 const assert = require("assert");
 const fs = require("fs");
@@ -70,7 +75,8 @@ assert.ok(tainted.html.includes("A &amp; B &lt;C&gt;"), "customer name escaped")
 const label_tainted = build({
   ...FX,
   codes: FX.codes.map((c) => ({ ...c, label: c.label === null ? null : `${evil}${c.label}` })),
-  daily: FX.daily.map((r) => (r.m === "pcv.procedure" || r.m === "pcv.collision" ? { ...r, dim: `${evil}${r.dim}` } : r))
+  daily: FX.daily.map((r) => (r.m === "pcv.procedure" || r.m === "pcv.collision" ? { ...r, dim: `${evil}${r.dim}` } : r)),
+  findings: FX.findings.map((f) => ({ ...f, label: `${evil}${f.label}`, description: `${evil}${f.description}` }))
 });
 assert.ok(!label_tainted.html.includes(evil), "code labels and dims are inert in the JSON blocks");
 
@@ -111,6 +117,20 @@ assert.ok(order.includes(R.busiest) && order.includes(R.biplane) && order.includ
 assert.strictEqual(model.views[R.biplane].inv.tubes.filter((t) => t.current).length, 2, "the biplane has two current tubes");
 assert.ok(model.views[R.biplane].inv.tubes.every((t) => /^tube \d+$/.test(t.value)), "tubes are ordinals");
 if (R.stale) assert.ok(model.not_reporting.some((r) => r.system_id === R.stale), "a not-reporting system");
+// findings
+assert.ok(FX.findings.length > 0, "the fixture carries findings");
+assert.ok(base.html.includes('<th scope="col">Open findings</th>'), "the open-findings column");
+for (const sid of order) {
+  const v = model.views[sid];
+  const tpl = base.html.slice(base.html.indexOf(`<template id="view-${sid}">`), base.html.indexOf("</template>", base.html.indexOf(`<template id="view-${sid}">`)));
+  assert.strictEqual((tpl.match(/<article class="fcard/g) || []).length, v.findings.length, `${sid}: one card per finding`);
+  assert.strictEqual(v.findings.length, FX.findings.filter((f) => f.system_id === sid).length, `${sid}: every stored finding shown`);
+  assert.ok(!/ \d{2}:\d{2} UTC/.test(tpl.slice(tpl.indexOf('<section class="findings">'))), `${sid}: cards in device days, no UTC instant`);
+}
+if (R.site_a) {
+  const tpl = base.html.slice(base.html.indexOf(`<template id="view-${R.site_a}">`));
+  assert.ok(tpl.slice(0, tpl.indexOf("</template>")).includes(`Same day at this site:</b> <a href="#${R.site_b}">${R.site_b}</a>`), "the site pair is marked and linked");
+}
 const PANEL_TITLES = Object.fromEntries(M.PANELS.map((p) => [p.key, p.label]));
 // capabilities removed: the busiest system without its use and mechanics metrics
 const drop = ["pcv.run", "pcv.exposure_run", "pcv.fluoro_start", "pcv.procedure", "pcv.collision"];
@@ -235,6 +255,19 @@ const panel_titles = (page) => page.$$eval(".panels > section > h2", (h) => h.ma
     const sb = await strip.boundingBox();
     await page.mouse.move(sb.x + sb.width * 0.5, sb.y + sb.height * 0.4);
     assert.ok((await page.$eval("#tip", (t) => (t.hidden ? "" : t.textContent))).includes("coverage"), "coverage strip tooltip");
+    // the findings bands (all history) on a system with findings, and their tooltip
+    const fsid = order.find((sid) => model.views[sid].bands.length);
+    await page.evaluate((s) => { location.hash = s; }, fsid);
+    await at(`#${fsid}`);
+    await page.click('.periodbar .seg button[data-period="all"]');
+    const bsvg = await page.$('.panels svg[aria-label="Findings in the period"]');
+    assert.ok(bsvg, "findings bands drawn");
+    assert.strictEqual((await bsvg.$$("rect.bandr")).length, model.views[fsid].bands.length, "one band per finding (all history)");
+    const bandRect = await bsvg.$("rect.bandr");
+    await bandRect.evaluate((e) => e.scrollIntoView({ block: "center" }));
+    const bb = await bandRect.boundingBox();
+    await page.mouse.move(bb.x + Math.min(bb.width / 2, 3), bb.y + bb.height / 2);
+    assert.ok((await page.$eval("#tip", (t) => (t.hidden ? "" : t.textContent))).includes("Philips CV"), "band tooltip names the finding");
     await page.click('.appnav a[href="#"]');
     await page.waitForSelector("#systems");
     assert.strictEqual(await page.title(), TITLE, "back on the dashboard");

@@ -77,17 +77,22 @@ function ev_list(obj, depth = 0) {
 //   observed_label(f)   the label of the Observed fact;
 //   display(recorded)   the object the readable evidence list shows (CV:
 //                       codes with their labels). The raw JSON is always
-//                       the stored evidence, unchanged.
-function finding_card(f, i, sid, { after_facts = () => "", observed_label = () => "Observed", display = (x) => x } = {}) {
+//                       the stored evidence, unchanged;
+//   device_days         true for a source with only the device wall clock
+//                       (Philips CV, Q85): the resolved day and the window
+//                       are shown as device days (f.resolved_day,
+//                       f.window_from, f.window_to), never as UTC instants.
+//                       Off by default: the GE cards are unchanged.
+function finding_card(f, i, sid, { after_facts = () => "", observed_label = () => "Observed", display = (x) => x, device_days = false } = {}) {
   const ev = f.evidence || {};
   const recorded = ev.last && typeof ev.last === "object" ? ev.last : ev;
   const when = f.status === "open"
     ? `Open since ${dlong(f.opened_day)}${f.last_trip_day ? ` · last tripped ${dlong(f.last_trip_day)}` : ""}`
-    : `Resolved ${utc(f.resolved_at)} · opened ${dlong(f.opened_day)}`;
+    : `Resolved ${device_days ? dlong(f.resolved_day) : utc(f.resolved_at)} · opened ${dlong(f.opened_day)}`;
   const facts = [
     [observed_label(f), f.observed === null ? "—" : esc(String(f.observed))],
     ["Baseline", f.baseline === null ? "—" : esc(String(f.baseline))],
-    ["Window", `${utc(f.window_start)} → ${utc(f.window_end)}`],
+    ["Window", device_days ? `${dlong(f.window_from)} – ${dlong(f.window_to)} (device days)` : `${utc(f.window_start)} → ${utc(f.window_end)}`],
     ["Trip days", f.trip_days === null ? "—" : String(f.trip_days)],
     ["Data through", dlong(f.data_through)]
   ];

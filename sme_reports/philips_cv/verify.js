@@ -27,7 +27,15 @@
 //      hashes, which never leave this process) and temperature days;
 //   6. inventory: tube / generator ordinals (numbered here from the raw
 //      serial hashes), first / last day, current, changes; software versions;
-//   7. code labels: every code the page lists.
+//   7. code labels: every code the page lists, and every code named in a
+//      finding's evidence is listed;
+//   8. findings (CV-6b): the open-findings column per severity and the
+//      attention order; every finding card, field by field and in order,
+//      from insight.findings + insight.finding_catalog (not the view); the
+//      device days of the window (here from the stored instants in JS, the
+//      page reads them in SQL); the "same day at this site" mark (a self
+//      join on public.systems.site_id here, a JS index in the model); the
+//      finding bands on the day axis.
 // Zero differences is a pass (exit 0); anything else exits 1.
 //
 // --probe plants one error of each kind in the model (after it is built from
@@ -35,7 +43,6 @@
 //
 // Usage (from the repo root):
 //   node sme_reports/philips_cv/verify.js [--as-of YYYY-MM-DD] [--max-diffs 20] [--probe]
-// Until 011 is on prod the model side needs PHILIPS_CV_INLINE_VIEWS=1 (dev only).
 
 const { open, close } = require("../ct/db");
 const { TX_MODE } = require("../ct/data");
@@ -102,6 +109,40 @@ const INV_SQL = `WITH v AS (
          ELSE v.l::date = (SELECT max(l::date) FROM v v3 WHERE v3.system_id = v.system_id AND v3.field = v.field) END AS current
   FROM v ORDER BY 1, 2, 3`;
 const CODES_SQL = `SELECT code_key, label, viewer_group, error_type, label_reviewed FROM insight.philips_cv_codes ORDER BY code_key`;
+// Findings in the page's order: open first (highest severity, newest opened
+// first), then resolved (newest resolved first); ties by key. The site mark:
+// other systems at the same site with the same key opened on the same day.
+const SEV_RANK = "CASE f.severity WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END";
+const FINDINGS_SQL = `SELECT f.system_id, f.finding_key, c.label, c.category, c.description, c.customer_visible, f.status, f.severity, f.evidence,
+    f.opened_at, f.resolved_at, to_char(f.data_through, 'YYYY-MM-DD') AS data_through, f.window_start, f.window_end, f.observed, f.baseline,
+    f.evidence ->> 'opened_day' AS opened_day, f.evidence ->> 'last_trip_day' AS last_trip_day, (f.evidence ->> 'trip_days')::int AS trip_days,
+    f.evidence ->> 'resolved_day' AS resolved_day,
+    coalesce((SELECT array_agg(g.system_id ORDER BY g.system_id COLLATE "C") FROM insight.findings g JOIN public.systems sg ON sg.id = g.system_id
+      WHERE g.source = 'philips_cv' AND g.finding_key = f.finding_key AND g.system_id <> f.system_id AND sg.site_id = s.site_id
+        AND g.evidence ->> 'opened_day' = f.evidence ->> 'opened_day'), '{}') AS same_site
+  FROM insight.findings f JOIN insight.finding_catalog c ON c.finding_key = f.finding_key LEFT JOIN public.systems s ON s.id = f.system_id
+  WHERE f.source = 'philips_cv'
+  ORDER BY f.system_id, (f.status = 'open') DESC, CASE WHEN f.status = 'open' THEN ${SEV_RANK} END DESC,
+    CASE WHEN f.status = 'open' THEN f.opened_at ELSE f.resolved_at END DESC, f.finding_key COLLATE "C"`;
+// Codes named anywhere in a finding's evidence (keys "code", any depth).
+const EV_CODES_SQL = `SELECT DISTINCT c #>> '{}' AS code FROM insight.findings f, jsonb_path_query(f.evidence, 'strict $.**.code') c
+  WHERE f.source = 'philips_cv' ORDER BY 1`;
+const msOf = (t) => (t === null || t === undefined ? null : new Date(t).getTime());
+const dayOfMs = (x) => (x === null ? null : ds(Math.floor(x / DAY)));
+function expected_finding(r) {
+  const ws = msOf(r.window_start), we = msOf(r.window_end);
+  return {
+    finding_key: r.finding_key, label: r.label, category: r.category, description: r.description, customer_visible: r.customer_visible,
+    status: r.status, severity: r.severity, opened_at: msOf(r.opened_at), resolved_at: msOf(r.resolved_at), data_through: r.data_through,
+    window_start: ws, window_end: we, observed: num(r.observed), baseline: num(r.baseline),
+    opened_day: r.opened_day, last_trip_day: r.last_trip_day, trip_days: r.trip_days,
+    trip: null, // no trip table (ct/model.js TRIP_FIELDS is CT's)
+    evidence: r.evidence,
+    resolved_day: r.resolved_day, window_from: dayOfMs(ws), window_to: we === null ? null : dayOfMs(we - DAY), // window_end is exclusive
+    same_site: r.same_site
+  };
+}
+
 // The lists, written with joins (data.js uses EXISTS).
 const LISTS_SQL = `WITH cfg AS (
     SELECT DISTINCT s.id, coalesce(s.process_log, false) AS polled FROM public.systems s
@@ -157,6 +198,9 @@ async function run_checks(t, { as_of = null } = {}, { mutate = null } = {}) {
   if (mutate) mutate(model);
   const T = dn(AS);
   const P = [AS];
+  const findings = await t.any(FINDINGS_SQL), ev_codes = await t.any(EV_CODES_SQL);
+  const fby = new Map();
+  for (const r of findings) { if (!fby.has(r.system_id)) fby.set(r.system_id, []); fby.get(r.system_id).push(r); }
   const [bounds, spans, days, cells, clock, tubes, temps, inv, codes, lists, periods] = [
     await t.any(BOUNDS_SQL, P), await t.any(SPANS_SQL), await t.any(DAYS_SQL), await t.any(CELLS_SQL, P), await t.any(CLOCK_SQL),
     await t.any(TUBES_SQL, P), await t.any(TEMP_SQL, P), await t.any(INV_SQL), await t.any(CODES_SQL), await t.any(LISTS_SQL, P),
@@ -168,7 +212,8 @@ async function run_checks(t, { as_of = null } = {}, { mutate = null } = {}) {
   const cellsOf = new Map();
   for (const c of cells) { if (!cellsOf.has(c.system_id)) cellsOf.set(c.system_id, []); cellsOf.get(c.system_id).push(c); }
   const fleet = check("fleet"), lst = check("lists"), cv = check("coverage"), ser = check("series"), ct = check("code tables"),
-    tb = check("tubes and temperature"), iv = check("inventory"), lb = check("code labels");
+    tb = check("tubes and temperature"), iv = check("inventory"), lb = check("code labels"),
+    fd = check("findings (cards, every field, in order; site marks)"), bd = check("finding bands");
 
   // ---- fleet and per system
   const rows = [];
@@ -189,6 +234,11 @@ async function run_checks(t, { as_of = null } = {}, { mutate = null } = {}) {
     }
     const ne = acc.resolved + acc.added + acc.split + acc.edge, tot = ne + acc.exact;
     const c = clk.get(sid) || {};
+    const mf = fby.get(sid) || [];
+    const op = { high: 0, medium: 0, low: 0, info: 0 };
+    for (const f of mf) if (f.status === "open") op[f.severity]++;
+    const att = mf.filter((f) => f.status === "open" && f.severity !== "info");
+    const max_sev = ["high", "medium", "low"].find((x) => att.some((f) => f.severity === x)) || null;
     const want = {
       group: L >= T - (CONTRACT.STALE - 1) ? "reporting" : "not_reporting", last_day: b.last_day, last_at: c.last_at ?? null, last_cov: calc(L) || "no_data",
       runs: per("pcv.run"), errors: per("pcv.error"),
@@ -196,7 +246,8 @@ async function run_checks(t, { as_of = null } = {}, { mutate = null } = {}) {
       generator: has("pcv.generator_fault") ? sumw("pcv.generator_fault", L - 29, L) : null,
       remote_down: has("pcv.remote_link") ? sumw("pcv.remote_link", L - 29, L, (x) => CONTRACT.REMOTE_DOWN.includes(x.dim)) : null,
       accuracy: { ...acc, not_exact: ne, total: tot, pct: tot ? Math.round((10000 * ne) / tot) / 100 : null },
-      clock_ahead_min: Number.isInteger(c.ahead_min) && c.ahead_min >= 1 ? c.ahead_min : null
+      clock_ahead_min: Number.isInteger(c.ahead_min) && c.ahead_min >= 1 ? c.ahead_min : null,
+      open: { ...op, total: op.high + op.medium + op.low + op.info, attention: att.length, max_severity: max_sev }
     };
     rows.push({ system_id: sid, ...want });
     const mr = [...model.reporting, ...model.not_reporting].find((r) => r.system_id === sid);
@@ -296,10 +347,29 @@ async function run_checks(t, { as_of = null } = {}, { mutate = null } = {}) {
     }
     want_inv.changes.sort((x, y) => cmp(x.day, y.day) || cmp(x.what, y.what) || cmp(x.value, y.value));
     iv(`${sid}.inventory`, v ? v.inv : null, want_inv);
+
+    // ---- findings: cards and bands
+    const wf = mf.map(expected_finding), gf = v ? v.findings : [];
+    fd(`${sid}.order`, gf.map((f) => `${f.finding_key}@${f.opened_at}`), wf.map((f) => `${f.finding_key}@${f.opened_at}`));
+    for (let i = 0; i < Math.max(gf.length, wf.length); i++) {
+      const w = wf[i] || {}, g = gf[i] || {};
+      for (const k of new Set([...Object.keys(g), ...Object.keys(w)])) fd(`${sid}.findings[${i}] ${w.finding_key || g.finding_key}.${k}`, g[k], w[k]);
+    }
+    const wb = mf.slice().sort((x, y) => cmp(x.opened_day || "", y.opened_day || "") || cmp(x.finding_key, y.finding_key)).map((f) => {
+      if (!f.opened_day) return null;
+      const od = dn(f.opened_day), ed = f.status === "open" ? L : f.resolved_day ? dn(f.resolved_day) : null;
+      if (ed === null || Math.min(ed, L) < Math.max(od, d0)) return null;
+      return { key: f.finding_key, label: f.label || f.finding_key, severity: f.severity, status: f.status,
+        from: Math.max(od, d0) - d0, to: Math.min(ed, L) - d0, opened_day: f.opened_day, end_day: ds(ed) };
+    }).filter(Boolean);
+    bd(`${sid}.bands`, v ? v.bands : null, wb);
   }
+  fd("findings of systems not shown", findings.filter((r) => !model.views[r.system_id]).map((r) => r.system_id), []);
   // order of the two lists
   const perd = (r) => (r.errors && r.errors.per_day !== null ? r.errors.per_day : -1);
-  fleet("reporting order", model.reporting.map((r) => r.system_id), rows.filter((r) => r.group === "reporting").sort((a, b) => perd(b) - perd(a) || cmp(a.system_id, b.system_id)).map((r) => r.system_id));
+  const rank = (x) => ["info", "low", "medium", "high"].indexOf(x);
+  const attention = (a, b) => rank(b.open.max_severity) - rank(a.open.max_severity) || b.open.attention - a.open.attention || perd(b) - perd(a) || cmp(a.system_id, b.system_id);
+  fleet("reporting order", model.reporting.map((r) => r.system_id), rows.filter((r) => r.group === "reporting").sort(attention).map((r) => r.system_id));
   fleet("not reporting order", model.not_reporting.map((r) => r.system_id), rows.filter((r) => r.group === "not_reporting").sort((a, b) => cmp(b.last_day, a.last_day) || cmp(a.system_id, b.system_id)).map((r) => r.system_id));
   // lists
   const L_ = (k) => lists.filter((r) => r.list === k).map((r) => r.id);
@@ -313,6 +383,7 @@ async function run_checks(t, { as_of = null } = {}, { mutate = null } = {}) {
     const c = cmap.get(code);
     lb(code, k, c ? { label: c.label, grp: c.viewer_group, type: c.error_type, reviewed: c.label_reviewed } : null);
   }
+  lb("evidence codes listed", ev_codes.map((r) => r.code).filter((x) => cmap.has(x) && !(x in model.codes)), []);
   return { checks, raw, model, as_of: AS, systems: sys.length };
 }
 
@@ -338,7 +409,16 @@ const PROBES = {
   "temperature: a mean": (m) => { const v = Object.values(m.views).find((x) => Object.keys(x.temp).length); const d = Object.keys(v.temp)[0]; v.temp[d][0][3] += 0.1; },
   "inventory: an ordinal": (m) => { const v = Object.values(m.views).find((x) => x.inv.tubes.length); v.inv.tubes[0].value = "tube 9"; },
   "inventory: a change day": (m) => { const v = Object.values(m.views).find((x) => x.inv.tubes.length); v.inv.changes.push({ what: "tube", value: "tube 9", day: "2026-01-01" }); },
-  "code labels: a label": (m) => { const k = Object.keys(m.codes)[0]; m.codes[k].label += " x"; }
+  "code labels: a label": (m) => { const k = Object.keys(m.codes)[0]; m.codes[k].label += " x"; },
+  "code labels: an evidence code": (m) => { const v = Object.values(m.views).find((x) => x.findings.some((f) => M.evidence_codes(f.evidence).some((c) => c in m.codes)));
+    const c = v.findings.map((f) => M.evidence_codes(f.evidence)).flat().find((k) => k in m.codes); delete m.codes[c]; },
+  "fleet: open findings": (m) => { first(m).open.medium++; },
+  "fleet: attention order": (m) => { if (m.reporting.length > 1) [m.reporting[0], m.reporting[1]] = [m.reporting[1], m.reporting[0]]; else m.reporting[0].open.max_severity = "info"; },
+  "findings: a field": (m) => { const v = Object.values(m.views).find((x) => x.findings.length); v.findings[0].severity = v.findings[0].severity === "low" ? "medium" : "low"; },
+  "findings: a window day": (m) => { const v = Object.values(m.views).find((x) => x.findings.length); v.findings[0].window_to = "2000-01-01"; },
+  "findings: the order": (m) => { const v = Object.values(m.views).find((x) => x.findings.length > 1); v.findings.reverse(); },
+  "findings: a site mark": (m) => { const v = Object.values(m.views).find((x) => x.findings.length); const f = v.findings.find((x) => x.same_site.length) || v.findings[0]; f.same_site = f.same_site.length ? [] : ["SME00000"]; },
+  "bands: a band's end": (m) => { const v = Object.values(m.views).find((x) => x.bands.length); v.bands[0].to -= 1; }
 };
 
 function args(argv) {
@@ -380,7 +460,7 @@ async function main() {
     }
     const { checks, raw, model, as_of, systems } = await db.tx({ mode: TX_MODE }, (t) => run_checks(t, o));
     const out = [];
-    out.push(`Philips CV Insights verify: as of ${as_of}, snapshot ${new Date(raw.snapshot_at).toISOString()} (read-only, repeatable read)${process.env.PHILIPS_CV_INLINE_VIEWS === "1" ? " [dev: model side from the 011 view bodies inlined]" : ""}`);
+    out.push(`Philips CV Insights verify: as of ${as_of}, snapshot ${new Date(raw.snapshot_at).toISOString()} (read-only, repeatable read)`);
     out.push(`fleet: ${systems} systems with data (${model.reporting.length} reporting, ${model.not_reporting.length} not reporting); polled without data ${model.polled_no_data.length}; configured not polled ${model.not_polled.length}; not configured ${model.not_configured.length}; code labels ${Object.keys(model.codes).length}`);
     out.push("");
     const rep = report_lines(checks, o.max_diffs);

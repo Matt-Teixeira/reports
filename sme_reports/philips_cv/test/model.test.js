@@ -8,7 +8,7 @@ const path = require("path");
 const zlib = require("zlib");
 const M = require("../model");
 const P = require("../privacy");
-const { view_bodies } = require("../data");
+const { build_philips_cv_page } = require("../render");
 
 const day = (n) => M.dstr(M.dnum("2026-11-01") + n);
 // one system S1: coverage days 0..39 (day 10 no data, day 39 partial), runs and errors every covered day
@@ -114,13 +114,89 @@ test("privacy guard: serial hashes, unit hashes, inventory rows in daily, addres
   assert.match(P.check(raw({ inventory_v: [{ system_id: "S1", field: "host", value: "x" }] })).join("\n"), /unknown field/);
 });
 
-test("the 011 view bodies are found for the dev inline form", () => {
-  const b = view_bodies();
-  assert.deepStrictEqual(Object.keys(b), ["daily", "codes", "capabilities", "coverage", "inventory"]);
-  for (const s of Object.values(b)) {
-    assert.doesNotMatch(s, /\bevent_hash\b|\bsource_id\b|\bsource_capture_datetime\b|\blog\.|\bpublic\./);
-    assert.match(s, /insight\.philips_cv_/);
+// findings (CV-6b): a stored row as api.philips_cv_findings_v gives it
+const F = (sid, key, sev, status, od, extra = {}) => ({
+  system_id: sid, source: "philips_cv", finding_key: key, label: key, category: "reliability", description: "d", customer_visible: false,
+  status, severity: sev, opened_at: `${od}T00:00:00Z`, resolved_at: status === "open" ? null : `${extra.rd}T00:00:00Z`, data_through: day(39),
+  window_start: `${od}T00:00:00Z`, window_end: `${M.dstr(M.dnum(od) + 7)}T00:00:00Z`, window_from: od, window_to: M.dstr(M.dnum(od) + 6),
+  observed: 3, baseline: null, evidence: { opened_day: od, resolved_day: extra.rd ?? null, trip_days: 2, last: { day: od, top_codes: [{ code: "510032770", n: 3 }] } }, ...extra.row
+});
+// two systems with data at one site (10), a third at another site (20)
+function fleet3(findings) {
+  const r = raw();
+  const copy = (sid) => ({ daily: r.daily.map((x) => ({ ...x, system_id: sid })), coverage: r.coverage.map((x) => ({ ...x, system_id: sid })),
+    capabilities: r.capabilities.map((x) => ({ ...x, system_id: sid })), summary: r.summary.map((x) => ({ ...x, system_id: sid })) });
+  const s2 = copy("S2"), s3 = copy("S3");
+  return raw({
+    daily: [...r.daily, ...s2.daily, ...s3.daily], coverage: [...r.coverage, ...s2.coverage, ...s3.coverage],
+    capabilities: [...r.capabilities, ...s2.capabilities, ...s3.capabilities], summary: [...r.summary, ...s2.summary, ...s3.summary],
+    identity: [{ system_id: "S1", site_id: 10 }, { system_id: "S2", site_id: 10 }, { system_id: "S3", site_id: 20 }],
+    findings
+  });
+}
+
+test("findings: open counts, attention order, cards in order, device days", () => {
+  const m = M.build_model(fleet3([
+    F("S1", "pcv_archive_failures", "low", "open", day(30)),
+    F("S2", "pcv_tube_generator_fault", "high", "open", day(31)),
+    F("S2", "pcv_error_storm", "medium", "resolved", day(5), { rd: day(20) }),
+    F("S3", "pcv_tube_changed", "info", "open", day(32)),
+    F("S3", "pcv_error_storm", "medium", "open", day(33), { row: { source: "ge_cv" } }) // another source: never shown
+  ]), { as_of: day(40) });
+  assert.deepStrictEqual(m.reporting.map((r) => r.system_id), ["S2", "S1", "S3"], "high, then low, then info-only (by errors, then id)");
+  assert.deepStrictEqual(m.reporting[0].open, { high: 1, medium: 0, low: 0, info: 0, total: 1, attention: 1, max_severity: "high" });
+  assert.deepStrictEqual(m.reporting[2].open, { high: 0, medium: 0, low: 0, info: 1, total: 1, attention: 0, max_severity: null });
+  const v2 = m.views.S2;
+  assert.deepStrictEqual(v2.findings.map((f) => [f.finding_key, f.status]), [["pcv_tube_generator_fault", "open"], ["pcv_error_storm", "resolved"]]);
+  assert.deepStrictEqual([v2.findings[1].resolved_day, v2.findings[1].window_from, v2.findings[1].window_to], [day(20), day(5), day(11)]);
+  assert.deepStrictEqual(v2.bands.map((b) => [b.key, b.from, b.to]), [["pcv_error_storm", 5, 20], ["pcv_tube_generator_fault", 31, 39]]);
+  assert.strictEqual(m.views.S3.findings.length, 1, "the ge_cv row is not shown");
+  assert.ok(m.codes["510032770"], "a code named in evidence gets its label");
+});
+
+test("findings: the same-day-at-this-site mark", () => {
+  const m = M.build_model(fleet3([
+    F("S1", "pcv_mains_power_fault", "low", "open", day(30)),
+    F("S2", "pcv_mains_power_fault", "low", "open", day(30)), // same site, key, day: marked
+    F("S3", "pcv_mains_power_fault", "low", "open", day(30)), // other site: not marked
+    F("S1", "pcv_archive_failures", "low", "open", day(25)),
+    F("S2", "pcv_archive_failures", "low", "open", day(26)) // same site, key, another day: not marked
+  ]), { as_of: day(40) });
+  const mark = (sid, key) => m.views[sid].findings.find((f) => f.finding_key === key).same_site;
+  assert.deepStrictEqual(mark("S1", "pcv_mains_power_fault"), ["S2"]);
+  assert.deepStrictEqual(mark("S2", "pcv_mains_power_fault"), ["S1"]);
+  assert.deepStrictEqual(mark("S3", "pcv_mains_power_fault"), []);
+  assert.deepStrictEqual(mark("S1", "pcv_archive_failures"), []);
+  // an unknown site never marks
+  const raw2 = fleet3([F("S1", "pcv_mains_power_fault", "low", "open", day(30)), F("S2", "pcv_mains_power_fault", "low", "open", day(30))]);
+  raw2.identity = raw2.identity.map((r) => ({ ...r, site_id: null }));
+  assert.deepStrictEqual(M.build_model(raw2, { as_of: day(40) }).views.S1.findings[0].same_site, []);
+});
+
+test("findings: cards show device days, never UTC instants; the mark links systems on the page", () => {
+  const { html } = build_philips_cv_page(M.build_model(fleet3([
+    F("S1", "pcv_mains_power_fault", "low", "resolved", day(10), { rd: day(18) }),
+    F("S2", "pcv_mains_power_fault", "low", "resolved", day(10), { rd: day(18) })
+  ]), { as_of: day(40) }));
+  assert.doesNotMatch(html, /Resolved \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC|\d{2}:\d{2} UTC → /);
+  assert.match(html, /Resolved Nov 19, 2026 · opened Nov 11, 2026/);
+  assert.match(html, /Nov 11, 2026 – Nov 17, 2026 \(device days\)/);
+  assert.match(html, /Same day at this site:<\/b> <a href="#S2">S2<\/a>/);
+  assert.match(html, /<th scope="col">Open findings<\/th>/);
+});
+
+test("privacy: finding evidence outside the reviewed vocabulary is refused", () => {
+  const ok = F("S1", "pcv_error_storm", "medium", "open", day(30));
+  ok.evidence.last.top_codes.push({ code: "os:Service Control Manager", n: 1 });
+  assert.deepStrictEqual(P.check_evidence([ok]), []);
+  for (const bad of ["peer 10.1.2.3", "SME01234", "C:\\Users\\x", "Some Free Text"]) {
+    const f = F("S1", "pcv_error_storm", "medium", "open", day(30));
+    f.evidence.last.memo = bad;
+    assert.notDeepStrictEqual(P.check_evidence([f]), [], bad);
   }
+  const k = F("S1", "pcv_error_storm", "medium", "open", day(30));
+  k.evidence["Bad Key"] = 1;
+  assert.match(P.check_evidence([k]).join(""), /not an identifier/);
 });
 
 test("the prod fixture builds, deterministically, with the Q67 systems", () => {
@@ -129,5 +205,7 @@ test("the prod fixture builds, deterministically, with the Q67 systems", () => {
   const rev = Object.fromEntries(Object.entries(FX).map(([k, v]) => [k, Array.isArray(v) ? v.slice().reverse() : v]));
   assert.deepStrictEqual(M.build_model(rev, { as_of: FX.as_of }), a);
   for (const k of ["busiest", "biplane", "nodata"]) assert.ok(a.views[FX.roles[k]], k);
+  assert.ok(FX.findings.length, "the fixture carries findings");
+  assert.ok(a.views[FX.roles.site_a].findings.some((f) => f.same_site.includes(FX.roles.site_b)), "the site pair is marked");
   assert.deepStrictEqual(P.check(FX), []);
 });
